@@ -412,16 +412,82 @@ audio cache during prefill.
   on the quant-tier plan but is now strictly required for v1 to reach the
   robot at all, not a nice-to-have.
 
+## Phase 1 validation evidence (dgxe smoke test)
+
+After wiring `_moshi/__init__.py` as a lazy thin shim over the installed
+`moshi` package, we ran two end-to-end smoke tests on dgxe against the
+real `nvidia/personaplex-7b-v1` checkpoint cached at
+`~/.cache/huggingface/hub/models--nvidia--personaplex-7b-v1/snapshots/
+fdaf4090a61cb315c138a1faee287ffd6c716309/`.
+
+**`_moshi.build_mimi_codec`** against `tokenizer-e351c8d8-checkpoint125.safetensors`:
+
+```
+MimiModel class: moshi.models.compression.MimiModel
+sample_rate: 24000
+frame_rate: 12.5
+num_codebooks (after set): 8
+decoded waveform shape: (1, 1, 9600) dtype: torch.float32
+```
+
+5 synthetic frames × (24000 / 12.5) = 9600 samples exactly, confirming
+(a) `get_mimi` factory wiring is correct, (b) `set_num_codebooks(8)` is
+applied, (c) `MimiModel.decode([B, K, T]) → [B, C, T_samples]` matches
+our reshape + flatten contract in `stage_input_processors/personaplex.py`.
+
+**`_moshi.build_lm_model`** against `model.safetensors`:
+
+```
+build_lm_model: 1.7s     (meta device + lazy load_state_dict(assign=True))
+LMModel class: moshi.models.lm.LMModel
+dim: 4096 n_q: 16 dep_q: 16 num_codebooks: 17
+len(emb): 16
+len(depformer_in): 16
+len(depformer_emb): 15
+len(linears): 16
+num parameters: 8,371,408,896   (~8.37 B)
+```
+
+Every structural assertion from `PersonaPlexLMKwargs` reproduces exactly,
+including the subtle `len(depformer_emb) == dep_q - 1 == 15` detail that
+drives the `depformer_emb.` prefix-count expectation in
+`test_kyutai_prefix_routing_covers_all_observed_prefixes`. The two weight
+patches inside `get_moshi_lm` (depformer self_attn shape expand + copy
+`0..7 → 8..15`) apply cleanly with `copy_missing_weights=True`.
+
+This is the evidence Phase 1 is on the right track. The next failure mode
+is wiring the per-frame `forward_embeddings` + 16-step `forward_depformer`
+loop into `personaplex_unified.forward()`; the model + codec bring-up
+itself is no longer a risk.
+
 ## Next concrete steps (in execution order)
 
-1. Vendor `lm.py`, `loaders.py`, `compression.py`, and streaming utilities
-   under `vllm_omni/model_executor/models/personaplex/_moshi/`.
-2. Add `configuration_personaplex.py` with the hardcoded defaults above.
-3. Scaffold `personaplex_unified.py` using `_moshi.lm.LMModel` as the inner
-   engine (start by deferring to it rather than reimplementing).
-4. Scaffold `personaplex_mimi_decoder.py` using `_moshi.compression.MimiModel`.
-5. Add the `stage_input_processors/personaplex.py` + YAML.
-6. Run `sanity_personaplex_nvidia.py` on dgxe against NVIDIA's own offline
-   example to get a reference WAV.
-7. Run our stage 0 + stage 1 end-to-end and diff the output codec codes against
-   the NVIDIA reference for a fixed seed.
+1. ✅ **Done.** Thin-shim `_moshi/__init__.py` over installed `moshi`
+   package (commit `045bf967`).
+2. ✅ **Done.** `configuration_personaplex.py` with hardcoded defaults
+   validated against the real checkpoint above.
+3. ✅ **Done.** `personaplex_unified.py` + `personaplex_mimi_decoder.py`
+   skeletons + registry entry.
+4. ✅ **Done.** `stage_input_processors/personaplex.py` + stage YAML.
+5. **Next.** Wire `LMModel.forward_embeddings` into
+   `PersonaPlexUnifiedForConditionalGeneration.forward()` prefill path
+   (Helium main transformer only, no depformer loop yet). Target: get a
+   bf16 hidden-state tensor out for a synthetic `[B, 17, T]` code input
+   and diff against NVIDIA's offline example on the same input.
+6. Wire the 16-step `forward_depformer(cb_index, sequence, transformer_out)`
+   loop and emit `multimodal_outputs["moshi_audio_codes"]` on the
+   Moshi-audio half (rows `[0..7]`).
+7. Stand up a vllm-omni dev venv on dgxe (aarch64 CUDA 12/13, currently
+   blocked on building `vllm` from source — no prebuilt aarch64 wheel for
+   0.19.0). Run the tiny-config skeleton pytest end-to-end.
+8. Write `design/personaplex/scripts/sanity_personaplex_nvidia.py` —
+   reference script that loads the checkpoint via NVIDIA's offline example
+   and dumps a reference WAV for a fixed seed, used as the parity target
+   for step 9.
+9. Parity-test our stage 0 + stage 1 end-to-end against that reference WAV
+   for a fixed seed, diffing the intermediate codec-code stream at the
+   stage 0 → stage 1 boundary.
+10. **Phase 2.** Freeze the upstream commit hash in `_moshi/NOTICE.txt`,
+    vendor the file closure listed there, apply the four classes of
+    modifications, and flip `_moshi/__init__.py` to import from the
+    local copies. Gate: Orin Nano deployment prep.
