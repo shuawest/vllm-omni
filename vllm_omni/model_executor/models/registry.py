@@ -162,6 +162,18 @@ _OMNI_MODELS = {
         "dynin_omni",
         "DyninOmniForConditionalGeneration",
     ),
+    ## NVIDIA PersonaPlex (Moshi architecture, dual-stream dep_q=16).
+    ## See design/personaplex/ on the fork for the full plan.
+    "PersonaPlexUnifiedForConditionalGeneration": (
+        "personaplex",
+        "personaplex_unified",
+        "PersonaPlexUnifiedForConditionalGeneration",
+    ),
+    "PersonaPlexMimiDecoder": (
+        "personaplex",
+        "personaplex_mimi_decoder",
+        "PersonaPlexMimiDecoder",
+    ),
 }
 
 

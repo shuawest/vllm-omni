@@ -1,0 +1,95 @@
+# PersonaPlex-7B-v1 (NVIDIA / Moshi architecture) -- turn-based MVP.
+#
+# Two-stage pipeline:
+#   Stage 0  PersonaPlexUnifiedForConditionalGeneration (ar)
+#            Helium temporal transformer + Depformer inner loop.
+#            Emits flattened Moshi-audio codebook tokens as
+#            multimodal_output["moshi_audio_codes"].
+#   Stage 1  PersonaPlexMimiDecoder (generation)
+#            Mimi codec decode → 24 kHz waveform.
+#
+# Design references:
+#   design/personaplex/03-stage-design.md
+#   design/personaplex/12-dgxe-findings.md  (errata; dep_q=16, Kyutai-native keys)
+#
+# Defaults below target bf16 on a DGX Spark (dgxe). Orin Nano deployment
+# will use an int4 sibling YAML (`personaplex_orin.yaml`) in a later phase.
+
+async_chunk: false
+stage_args:
+  - stage_id: 0
+    stage_type: llm
+    is_comprehension: true
+    runtime:
+      devices: "0"
+    engine_args:
+      model_stage: personaplex_unified
+      max_num_seqs: 1
+      model_arch: PersonaPlexUnifiedForConditionalGeneration
+      worker_type: ar
+      scheduler_cls: vllm_omni.core.sched.omni_ar_scheduler.OmniARScheduler
+      enforce_eager: true         # TODO: flip to false once CUDA-graph wrapping of the depth loop is implemented.
+      trust_remote_code: false    # Vendored under models/personaplex/_moshi/; no remote code needed.
+      async_scheduling: false
+      enable_prefix_caching: false
+      engine_output_type: latent
+      gpu_memory_utilization: 0.6
+      distributed_executor_backend: "mp"
+      # One Moshi frame ≈ 17 tokens (1 text + 16 audio) of per-step state;
+      # 12.5 fps * 60 s of audio = 12750 tokens ≈ 13k. Round up for headroom.
+      max_num_batched_tokens: 16384
+      max_model_len: 16384
+      custom_process_next_stage_input_func: vllm_omni.model_executor.stage_input_processors.personaplex.unified2mimi
+    default_sampling_params:
+      # The unified stage samples audio internally (temperature 0.8, top_k 250
+      # per NVIDIA defaults). These are the TEXT-stream sampling params only;
+      # they go to vLLM's outer sampler for the inner-monologue text token.
+      temperature: 0.7
+      top_k: 25
+      max_tokens: 750              # 60 s of audio @ 12.5 Hz = 750 frames
+      seed: 42
+      detokenize: false
+      repetition_penalty: 1.0
+
+  - stage_id: 1
+    stage_type: llm
+    runtime:
+      devices: "0"
+    engine_args:
+      model_stage: personaplex_mimi
+      max_num_seqs: 1
+      model_arch: PersonaPlexMimiDecoder
+      worker_type: generation
+      scheduler_cls: vllm_omni.core.sched.omni_generation_scheduler.OmniGenerationScheduler
+      enforce_eager: true
+      trust_remote_code: false
+      async_scheduling: false
+      enable_prefix_caching: false
+      engine_output_type: audio
+      gpu_memory_utilization: 0.2
+      distributed_executor_backend: "mp"
+      # Flat stream is codebook-major: Q=8 codebooks * 750 frames = 6000 tokens.
+      # 4x headroom = 24k.
+      max_num_batched_tokens: 24576
+      max_model_len: 24576
+    engine_input_source: [0]
+    final_output: true
+    final_output_type: audio
+    default_sampling_params:
+      temperature: 0.0
+      top_p: 1.0
+      top_k: -1
+      max_tokens: 24576
+      seed: 42
+      detokenize: true
+      repetition_penalty: 1.0
+
+runtime:
+  enabled: true
+  defaults:
+    window_size: -1
+    max_inflight: 1
+  edges:
+    - from: 0
+      to: 1
+      window_size: -1

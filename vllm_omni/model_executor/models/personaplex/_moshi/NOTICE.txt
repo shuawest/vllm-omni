@@ -1,0 +1,55 @@
+PersonaPlex Moshi (vendored)
+============================
+
+This subpackage contains a vendored, frozen copy of NVIDIA's fork of the
+Kyutai ``moshi`` Python package, as required to load and run the
+``nvidia/personaplex-7b-v1`` checkpoint.
+
+Upstream sources
+----------------
+
+    Repository : https://github.com/NVIDIA/personaplex
+    Subdirectory: moshi/moshi/
+    Commit hash : TBD (to be filled in when files are vendored)
+    License     : see upstream repository (expected: MIT, inherited from
+                  kyutai-labs/moshi)
+
+Derivation
+----------
+
+NVIDIA's ``personaplex`` is itself a fork of ``kyutai-labs/moshi``, the
+original reference implementation of the Moshi speech model:
+
+    Repository : https://github.com/kyutai-labs/moshi
+    License    : MIT
+
+The combination of (a) NVIDIA's hardcoded ``_lm_kwargs`` for the 7B v1
+checkpoint, (b) the dual-stream ``dep_q == 16`` configuration, and (c) the
+custom weight layout (``depformer_weights_per_step=True``, separate
+``tokenizer-*.safetensors`` for Mimi) makes it impossible to load PersonaPlex
+via the HuggingFace ``transformers`` Moshi classes. Hence the vendoring.
+
+Modifications vs. upstream
+--------------------------
+
+The vendored files are copied verbatim with the following planned deltas:
+
+1. ``CUDAGraphed(...)`` wrappers stripped from ``LMGen._init_streaming_state``.
+   vLLM-Omni manages CUDA graphs and ``torch.compile`` itself via
+   ``CUDAGraphWrapper``, and the vendored loop runs inside our
+   ``OmniGPUModelRunner``.
+2. ``_lm_kwargs`` dict replaced by lookups into ``PersonaPlexConfig``
+   (see ``configuration_personaplex.py``), so a single source of truth for
+   hyperparameters lives next to the vLLM-Omni model class.
+3. File-level imports retargeted to the vendored subpackage
+   (``from ._utils import ...`` etc.) so the subpackage is self-contained and
+   does not need NVIDIA's ``moshi`` pip package at runtime.
+
+Each modification is documented inline with a ``# vllm-omni:`` comment
+directly above the changed line so re-syncing against upstream is mechanical.
+
+Do not edit vendored files for any reason other than (a) a fresh re-sync
+against a newer upstream commit, (b) the three classes of changes listed
+above, or (c) quantization integration points needed by vLLM-Omni. All other
+changes should go into the wrapping classes (``personaplex_unified.py``,
+``personaplex_mimi_decoder.py``) instead.
