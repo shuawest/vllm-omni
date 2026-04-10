@@ -1,5 +1,19 @@
 # 02 — Mapping Moshi onto vLLM-Omni
 
+> **⚠ Corrections (2026-04) — see [`12-dgxe-findings.md`](12-dgxe-findings.md).**
+> The two-stage shape (Unified → Mimi) and the Option A / Option B decision
+> below are still correct. What changed after `dgxe` inspection:
+>
+> - The unified stage wraps **vendored NVIDIA `LMModel`**, not HF
+>   `MoshiForConditionalGeneration`. See doc 12 §"Implementation strategy".
+> - The inner depth-decoder loop runs for **16 codebook steps per frame**,
+>   not 8 — the per-frame compute budget doubles vs. doc 06's estimate.
+> - Cross-stage payload `moshi_audio_codes` is the **first 8 rows** (indices
+>   `[0..7]`) of the unified stage's `[16, T]` audio buffer; the user-audio
+>   rows `[8..15]` are written but discarded in turn-based mode.
+>
+> Rest of this doc kept as original intent.
+
 This document is the central design decision for the MVP. It answers:
 
 > *How do Moshi's three components fit into vLLM-Omni's stage / AR-module

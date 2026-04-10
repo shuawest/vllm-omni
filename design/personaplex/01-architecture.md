@@ -1,5 +1,24 @@
 # 01 — Moshi / PersonaPlex architecture
 
+> **⚠ Corrections (2026-04) — see [`12-dgxe-findings.md`](12-dgxe-findings.md).**
+> Several assumptions in this doc were invalidated by direct inspection of
+> `nvidia/personaplex-7b-v1` on `dgxe`. Specifically:
+>
+> - **`dep_q = 16`, not 8.** PersonaPlex is a true dual-stream model: 8
+>   Moshi-audio codebooks + 8 user-audio codebooks, both predicted every
+>   frame. `n_q = 16`, total channels per frame = 17 (1 text + 16 audio).
+> - **No HuggingFace `transformers.MoshiForConditionalGeneration` path.**
+>   PersonaPlex ships a minimal `config.json` (`{"model_type":
+>   "personaplex", "version": "7b-v1"}`) and Kyutai-native safetensor keys.
+>   The "HuggingFace transformers support" section at the bottom of this doc
+>   is obsolete for PersonaPlex — it only applied to `kyutai/moshiko-*`.
+> - **Mimi weights live in a separate file**
+>   (`tokenizer-*.safetensors`), not under `audio_encoder.*` in the main
+>   checkpoint.
+>
+> The rest of this document is kept as original design intent for reference.
+> When in doubt, `12-dgxe-findings.md` is authoritative.
+
 ## Overview
 
 PersonaPlex-7B-v1 is an NVIDIA-trained checkpoint of the Kyutai Moshi

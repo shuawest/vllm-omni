@@ -35,8 +35,20 @@ Full-duplex behavior is explicitly out of scope for Phase 1 and is tracked in
 | [`09-risks-and-open-questions.md`](09-risks-and-open-questions.md) | Known risks, required decisions, upstream-dependent items.          |
 | [`10-phase2-fullduplex.md`](10-phase2-fullduplex.md) | Rough design for eventual full-duplex support — out of scope for MVP.    |
 | [`11-work-breakdown.md`](11-work-breakdown.md) | Ordered task list mapping to commits / PRs on the fork.                     |
+| [`12-dgxe-findings.md`](12-dgxe-findings.md)   | **Reality check after dgxe inspection.** Errata for docs 01/02/04/05/06 — read this before writing code. |
 
 ## TL;DR
+
+> **Correction — read [`12-dgxe-findings.md`](12-dgxe-findings.md) alongside this TL;DR.**
+> After actually inspecting `nvidia/personaplex-7b-v1` on `dgxe` we learned:
+> - PersonaPlex is **not** loadable via HF `transformers.MoshiForConditionalGeneration`
+>   (its `config.json` is only `{"model_type": "personaplex", "version": "7b-v1"}`
+>   and its safetensor keys are Kyutai-native).
+> - `dep_q = 16` — it is a dual-stream model (8 Moshi audio codebooks + 8 user
+>   audio codebooks), not single-stream like stock Kyutai Moshi.
+> - Implementation strategy shifts from "use HF Moshi classes" to "vendor
+>   NVIDIA's `moshi_personaplex` sources under `models/personaplex/_moshi/`".
+> - The 2-stage pipeline (Unified → Mimi) is unchanged.
 
 1. Mirror the Qwen3-Omni three-stage layout because Moshi's decomposition cleanly
    matches it:

@@ -10,17 +10,18 @@ The status column tracks where we are; update it as work progresses.
 |----|----------------------------------------------------------------------------------------|-------------------------------------------------------------|--------|
 | 0  | Create `feat/personaplex-mvp` branch on `shuawest/vllm-omni`.                          | (branch only)                                               | done   |
 | 1  | Land this design doc set under `design/personaplex/`.                                   | `design/personaplex/*.md`                                   | done   |
-| 2  | Clone the fork on `dgxe`, install dev environment, run smoke tests.                     | `dgxe:~/dev/repos/vllm-omni`                                | pending |
-| 3  | **Q1–Q4 verifications.** Run the inspection scripts in `design/personaplex/scripts/` to confirm assumptions about HF Moshi class registration, PersonaPlex `config.json`, key prefixes, and `MoshiDepthDecoder` API. Fold any findings back into `05-weights-and-config.md` and `09-risks-and-open-questions.md`. | `design/personaplex/scripts/`                                | pending |
-| 4  | Sanity-test stock `MoshiForConditionalGeneration` end-to-end on `dgxe`.                | `design/personaplex/scripts/sanity_moshi_hf.py`             | pending |
-| 5  | Sanity-test PersonaPlex weights via stock HF on `dgxe`.                                | `design/personaplex/scripts/sanity_personaplex_hf.py`       | pending |
-| 6  | Skeleton `personaplex/` model package + registry alias. No real `forward()`.            | `vllm_omni/model_executor/models/personaplex/`              | pending |
-| 7  | Implement `PersonaPlexMimiDecoder` and a one-stage scratch YAML.                       | `personaplex_mimi_decoder.py`, `stage_configs/personaplex_mimi_only.yaml` (scratch) | pending |
+| 2  | Clone the fork on `dgxe`, install dev environment, run smoke tests.                     | `dgxe:~/dev/repos/vllm-omni`                                | done   |
+| 3  | **dgxe reality check.** Inspect PersonaPlex config/checkpoint/LMModel. Record findings in `12-dgxe-findings.md` and add correction banners to docs 01/02/04/05/06. | `design/personaplex/12-dgxe-findings.md`                    | done    |
+| 4  | ~~Sanity-test stock `MoshiForConditionalGeneration`~~ — **dropped.** PersonaPlex is not HF-compatible; stock Moshi sanity is not on the critical path. | —                                                           | dropped |
+| 5  | Sanity-test PersonaPlex end-to-end via **NVIDIA's own offline script** on `dgxe` (`python -m moshi.offline`). Capture reference WAV. | `dgxe:~/personaplex/`                                       | pending |
+| 5a | Vendor `moshi_personaplex` sources (`lm.py`, `loaders.py`, `compression.py`, streaming utils) into `vllm_omni/model_executor/models/personaplex/_moshi/` with `NOTICE.txt`. | `models/personaplex/_moshi/`                                | pending |
+| 6  | Skeleton `personaplex/` model package + registry entry + `configuration_personaplex.py` dataclass. No real `forward()`. | `vllm_omni/model_executor/models/personaplex/`              | pending |
+| 7  | Implement `PersonaPlexMimiDecoder` (wraps vendored `_moshi.compression.MimiModel`) and a one-stage scratch YAML. Load from separate `tokenizer-*.safetensors`. | `personaplex_mimi_decoder.py`, `stage_configs/personaplex_mimi_only.yaml` (scratch) | pending |
 | 8  | Test Mimi-only stage by feeding hand-crafted codec tensors.                            | `tests/e2e/offline_inference/test_personaplex_mimi.py`      | pending |
 | 9  | Implement unified stage prefill (`_embed_frames`, prefill `forward()`).                | `personaplex_unified.py`                                    | pending |
-| 10 | Numerical parity test: unified prefill vs stock HF Moshi prefill on a fixed input.     | `tests/e2e/offline_inference/test_personaplex_unified_prefill.py` | pending |
-| 11 | Implement `_run_depth_decoder` + single-step decode in unified stage.                  | `personaplex_unified.py`                                    | pending |
-| 12 | Numerical parity test: unified single-step decode vs stock HF Moshi.                   | same test file                                              | pending |
+| 10 | Numerical parity test: unified prefill vs **NVIDIA `LMModel.forward_embeddings`** on a fixed input. | `tests/e2e/offline_inference/test_personaplex_unified_prefill.py` | pending |
+| 11 | Implement `_run_depth_decoder` (16-step loop via `LMModel.forward_depformer`) + single-step decode. | `personaplex_unified.py`                                    | pending |
+| 12 | Numerical parity test: unified single-step decode vs **NVIDIA `LMGen.step`** on same seed. | same test file                                              | pending |
 | 13 | Implement `get_input_embeddings` audio-feedback path. Multi-step decode parity test.   | `personaplex_unified.py`                                    | pending |
 | 14 | Stage transition processor `unified2mimi`, full two-stage YAML.                        | `stage_input_processors/personaplex.py`, `stage_configs/personaplex.yaml` | pending |
 | 15 | Offline example `examples/offline_inference/personaplex/end2end.py` (bf16, dgxe).       | `examples/offline_inference/personaplex/`                   | pending |

@@ -1,5 +1,35 @@
 # 05 — Weights, config, and tokenizer
 
+> **⚠ This doc is LARGELY OBSOLETE — see
+> [`12-dgxe-findings.md`](12-dgxe-findings.md).**
+>
+> The WeightsMapper strategy, the HF-Moshi prefix mappings, and the
+> `config.json` expectations in this doc were all based on PersonaPlex
+> following the HuggingFace `transformers.MoshiConfig` / `MoshiForConditionalGeneration`
+> path. It does not. The real situation:
+>
+> - `config.json` is only `{"model_type": "personaplex", "version": "7b-v1"}`.
+>   All architecture constants come from NVIDIA's `loaders.py::_lm_kwargs`
+>   (see doc 12 §"LMModel hyperparameters"), which we mirror in our own
+>   `configuration_personaplex.py` dataclass.
+> - Checkpoint prefixes are Kyutai-native (`transformer.`, `depformer.`,
+>   `emb.`, `linears.`, `depformer_in.`, `depformer_emb.`, `depformer_text_emb.`,
+>   `text_emb.`, `text_linear.`, `out_norm.`). There is **no**
+>   `model.decoder.`, `model.depth_decoder.`, `lm_head.`, or `audio_encoder.`
+>   prefix. The HF `hf_to_vllm_mapper` in this doc is wrong.
+> - Mimi weights are a separate file, `tokenizer-*.safetensors`, not packed
+>   under `audio_encoder.*` in the main `model.safetensors`.
+> - `trust_remote_code=false` is still correct — but the reason is that we
+>   vendor the model code ourselves under
+>   `vllm_omni/model_executor/models/personaplex/_moshi/`, not that the HF
+>   classes handle it.
+>
+> The voice-prompt section at the bottom is still broadly correct.
+>
+> For the authoritative weight-loading strategy, read
+> [`12-dgxe-findings.md`](12-dgxe-findings.md) §"Weight loading maps Kyutai
+> → our class directly".
+
 ## Checkpoint layout
 
 PersonaPlex is distributed from `nvidia/personaplex-7b-v1` on the HuggingFace

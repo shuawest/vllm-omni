@@ -1,5 +1,24 @@
 # 06 — Inputs, outputs, and the unified-stage forward pass
 
+> **⚠ Corrections (2026-04) — see [`12-dgxe-findings.md`](12-dgxe-findings.md).**
+> Read alongside doc 12. Main deltas in this doc:
+>
+> - `dep_q = 16`, so the inner depth-decoder loop below runs **16 times per
+>   frame**, not 8. The compute-budget table at the bottom assumes 8 and is
+>   optimistic by ~2×.
+> - `_run_depth_decoder` targets NVIDIA's `LMModel.forward_depformer(cb_index,
+>   sequence, transformer_out)`, **not** HF's `MoshiDepthDecoder`. The
+>   pseudocode below is approximately right in spirit but the method names
+>   are wrong — see doc 12 §"NVIDIA's LMModel forward pass".
+> - `_embed_frames` sums the **text embedding + 16 per-codebook audio
+>   embeddings** (8 Moshi rows + 8 user rows). In turn-based mode the user
+>   rows are zeros. The `audio_embed` ModuleList has length 16, not 8.
+> - `_frames_buffer` shape is `[16, T]` on the unified stage's side.
+>   `multimodal_outputs["moshi_audio_codes"]` exposes only the Moshi half
+>   (rows `[0..7]`) to the Mimi stage.
+>
+> Rest of this doc kept as original intent.
+
 This doc traces a full request through the MVP pipeline, focusing on the tricky
 bit: the unified stage's `forward()` method.
 

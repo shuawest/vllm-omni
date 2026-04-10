@@ -1,5 +1,30 @@
 # 04 — Model module layout
 
+> **⚠ Corrections (2026-04) — see [`12-dgxe-findings.md`](12-dgxe-findings.md).**
+> The file split below is still correct. What changed:
+>
+> - Add `_moshi/` subpackage — vendored copy of NVIDIA's
+>   `moshi_personaplex` sources (lm.py, loaders.py, compression.py, …),
+>   stripped of CUDA-graph wrappers and with a `NOTICE.txt` recording the
+>   upstream commit hash. The unified stage and the Mimi stage both import
+>   from `_moshi` rather than from `transformers`.
+> - `configuration_personaplex.py` is a **hardcoded dataclass**, not an
+>   adapter around `transformers.MoshiConfig`. PersonaPlex's `config.json`
+>   has only `{"model_type": "personaplex", "version": "7b-v1"}`, so the
+>   architecture numbers live in code, not in the HF config.
+> - `hf_to_vllm_mapper = WeightsMapper(...)` in `personaplex_unified.py` is
+>   replaced by a Kyutai-prefix routing table — see doc 12 §"Weight
+>   loading". `AutoWeightsLoader` is no longer used for stage 0.
+> - `PersonaPlexMimiDecoder.load_weights` does **not** consume the main
+>   `load_weights` iterator. Mimi weights live in a separate
+>   `tokenizer-*.safetensors`; stage 1 opens it directly via
+>   `safetensors.torch.load_file`.
+> - Registry alias `"MoshiForConditionalGeneration" → PersonaPlex` is
+>   dropped — stock Kyutai Moshi is a different checkpoint shape (`dep_q=8`)
+>   and needs its own wrapper if anyone ever wants it.
+>
+> Rest of this doc kept as original intent.
+
 ## Directory structure
 
 ```
