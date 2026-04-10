@@ -124,30 +124,20 @@ class PersonaPlexMimiDecoder(nn.Module):
             return
         codec_path = self._locate_mimi_safetensors()
 
-        # NOTE(vllm-omni): MimiModel lives in the vendored _moshi subpackage.
-        # That subpackage is a placeholder until the NVIDIA sources are
-        # dropped in (see _moshi/NOTICE.txt). Import lazily and raise a
-        # clear error until it exists.
-        try:
-            from ._moshi.compression import MimiModel  # type: ignore
-        except ImportError as e:
-            raise NotImplementedError(
-                "PersonaPlex Mimi decoder requires the vendored _moshi "
-                "subpackage to be populated. This is tracked as step 5a of "
-                "design/personaplex/11-work-breakdown.md; until then this "
-                "stage cannot run."
-            ) from e
-
-        import safetensors.torch
-
-        state_dict = safetensors.torch.load_file(codec_path)
-        codec = MimiModel.from_state_dict(  # type: ignore[attr-defined]
-            state_dict,
-            num_codebooks_decode=self._num_codebooks,
-        )
+        # ``_moshi.build_mimi_codec`` wraps NVIDIA's ``get_mimi(...)`` factory,
+        # which builds the SEANet encoder/decoder + 2x ProjectedTransformer +
+        # SplitResidualVectorQuantizer with PersonaPlex-specific kwargs, loads
+        # the safetensors weights via ``safetensors.torch.load_model``, and
+        # calls ``set_num_codebooks(8)``. See ``_moshi/__init__.py`` for the
+        # two-phase vendoring strategy.
+        from ._moshi import build_mimi_codec
 
         device = self.vllm_config.device_config.device
-        codec = codec.to(device=device, dtype=torch.float32)
+        codec = build_mimi_codec(
+            codec_path,
+            device=device,
+            num_codebooks_decode=self._num_codebooks,
+        )
         codec.eval()
         self._codec = codec
         logger.info(

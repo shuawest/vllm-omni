@@ -253,13 +253,50 @@ Two options for the vendoring scope:
   Orin Nano deploy is fully self-contained.
 - Cons: ~2000 LOC of vendored code to keep current; manual upstream sync.
 
-**Decision: Option V2 (vendor).** The disconnected-robot target is the
-deciding factor: every extra pip dep is a new thing that might not build on
-aarch64 Orin, and vendoring lets us patch the LMModel for vLLM paged-KV without
-upstream approval. Vendored code goes under
-`vllm_omni/model_executor/models/personaplex/_moshi/` with a clear
+**Decision: Option V2 (vendor) — executed in two phases.** The
+disconnected-robot target is the deciding factor: every extra pip dep is a
+new thing that might not build on aarch64 Orin, and vendoring lets us patch
+the LMModel for vLLM paged-KV without upstream approval. Vendored code goes
+under `vllm_omni/model_executor/models/personaplex/_moshi/` with a clear
 `NOTICE.txt`. This is the same pattern MiMo-Audio uses for its vendored
 components.
+
+#### Two-phase execution
+
+Vendoring the full NVIDIA `moshi` dependency closure up front is a 30+ file
+port (`lm.py`, `compression.py`, `loaders.py`, plus `modules/transformer.py`,
+`modules/seanet.py`, `modules/streaming.py`, `modules/conv.py`,
+`modules/rope.py`, `modules/gating.py`, `quantization/*.py`, and several
+`utils/*.py` files — total ~2000 LOC). Doing that in one commit blocks all
+other progress and concentrates risk. Instead we split the decision into two
+phases with a **single point of indirection** so the eventual vendoring is a
+one-file flip:
+
+- **Phase 1 — thin shim (current).** `_moshi/__init__.py` provides lazy
+  re-exports (`LMModel`, `LMGen`, `MimiModel`) and factory helpers
+  (`build_lm_model`, `build_mimi_codec`) that wrap NVIDIA's
+  `moshi.models.loaders.get_moshi_lm` and `get_mimi`. The consumer classes
+  (`personaplex_unified.py`, `personaplex_mimi_decoder.py`) import *only*
+  from `._moshi`, never directly from `moshi.*`. On dgxe, the `moshi`
+  package is installed editable from `~/personaplex/moshi` inside the
+  vllm-omni dev venv; no source is copied into the repo yet. This is the
+  right tradeoff for iterating quickly against the real NVIDIA sources
+  while the stage-0 forward path stabilizes.
+
+- **Phase 2 — frozen vendored subset (Orin Nano deployment).** At the point
+  we actually ship to the disconnected robot, we copy the minimum file
+  closure listed above under `_moshi/` (with `NOTICE.txt` and the upstream
+  commit hash frozen), apply the three mandatory modifications (strip
+  `CUDAGraphed`, retarget `_lm_kwargs` at `PersonaPlexConfig`, rewrite
+  cross-file imports), and remove the NVIDIA pip dependency from the robot
+  build. Because consumers only touch `._moshi`, this phase requires
+  editing one file (`_moshi/__init__.py`) — the lazy `__getattr__` becomes
+  a plain `from ._lm import LMModel` etc.
+
+This split means Phase 1 gives us a fully working dgxe integration without
+committing to the full vendor-and-strip pass, and Phase 2 becomes a focused
+commit whose diff is contained to `_moshi/`. See `_moshi/NOTICE.txt` for the
+implementation contract.
 
 ### 2. `configuration_personaplex.py` is a hardcoded dataclass.
 

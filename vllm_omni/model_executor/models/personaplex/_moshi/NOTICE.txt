@@ -1,55 +1,96 @@
-PersonaPlex Moshi (vendored)
-============================
+PersonaPlex Moshi integration (thin shim / vendoring placeholder)
+=================================================================
 
-This subpackage contains a vendored, frozen copy of NVIDIA's fork of the
-Kyutai ``moshi`` Python package, as required to load and run the
-``nvidia/personaplex-7b-v1`` checkpoint.
+This subpackage is the *single* integration point between our vLLM-Omni
+model code and NVIDIA's PersonaPlex fork of the Kyutai ``moshi`` package.
+See ``__init__.py`` for the public surface and ``design/personaplex/
+12-dgxe-findings.md`` for the full rationale.
 
-Upstream sources
-----------------
+Two-phase vendoring decision
+----------------------------
 
-    Repository : https://github.com/NVIDIA/personaplex
-    Subdirectory: moshi/moshi/
-    Commit hash : TBD (to be filled in when files are vendored)
-    License     : see upstream repository (expected: MIT, inherited from
-                  kyutai-labs/moshi)
+Phase 1 — **thin shim over installed ``moshi`` (current).**
 
-Derivation
-----------
+    ``__init__.py`` lazily re-exports ``LMModel``, ``LMGen``, ``MimiModel``
+    and provides ``build_lm_model`` / ``build_mimi_codec`` factories that
+    wrap NVIDIA's ``moshi.models.loaders.get_moshi_lm`` and
+    ``moshi.models.loaders.get_mimi``. No source is vendored in this
+    phase; the consumer code still imports *only* from this subpackage, so
+    flipping to Phase 2 is a one-file change.
 
-NVIDIA's ``personaplex`` is itself a fork of ``kyutai-labs/moshi``, the
-original reference implementation of the Moshi speech model:
+    This is the right tradeoff for dgxe-based development against the real
+    NVIDIA sources without committing to a 30+ file vendor-and-strip pass
+    before we know which parts we actually need.
 
-    Repository : https://github.com/kyutai-labs/moshi
-    License    : MIT
+    Install on dgxe::
 
-The combination of (a) NVIDIA's hardcoded ``_lm_kwargs`` for the 7B v1
-checkpoint, (b) the dual-stream ``dep_q == 16`` configuration, and (c) the
-custom weight layout (``depformer_weights_per_step=True``, separate
-``tokenizer-*.safetensors`` for Mimi) makes it impossible to load PersonaPlex
-via the HuggingFace ``transformers`` Moshi classes. Hence the vendoring.
+        cd ~/personaplex/moshi
+        pip install -e .          # inside the vllm-omni dev venv
 
-Modifications vs. upstream
---------------------------
+Phase 2 — **frozen vendored subset (future, for Orin Nano deployment).**
 
-The vendored files are copied verbatim with the following planned deltas:
+    Copy a stripped subset of the NVIDIA ``moshi`` sources under this
+    directory so the robot target can run without the NVIDIA pip package
+    on a disconnected network. The file set we expect to need, based on
+    ``moshi.models.{lm, compression, loaders}`` dependency closure as of
+    the commit pinned below:
 
-1. ``CUDAGraphed(...)`` wrappers stripped from ``LMGen._init_streaming_state``.
-   vLLM-Omni manages CUDA graphs and ``torch.compile`` itself via
-   ``CUDAGraphWrapper``, and the vendored loop runs inside our
-   ``OmniGPUModelRunner``.
-2. ``_lm_kwargs`` dict replaced by lookups into ``PersonaPlexConfig``
-   (see ``configuration_personaplex.py``), so a single source of truth for
-   hyperparameters lives next to the vLLM-Omni model class.
-3. File-level imports retargeted to the vendored subpackage
-   (``from ._utils import ...`` etc.) so the subpackage is self-contained and
-   does not need NVIDIA's ``moshi`` pip package at runtime.
+        moshi/models/lm.py              -> _moshi/lm.py
+        moshi/models/compression.py     -> _moshi/compression.py
+        moshi/models/loaders.py         -> _moshi/loaders.py
+        moshi/modules/transformer.py    -> _moshi/modules/transformer.py
+        moshi/modules/seanet.py         -> _moshi/modules/seanet.py
+        moshi/modules/streaming.py      -> _moshi/modules/streaming.py
+        moshi/modules/conv.py           -> _moshi/modules/conv.py
+        moshi/modules/rope.py           -> _moshi/modules/rope.py
+        moshi/modules/gating.py         -> _moshi/modules/gating.py
+        moshi/quantization/*.py         -> _moshi/quantization/*.py
+        moshi/utils/compile.py          -> _moshi/utils/compile.py
+        moshi/utils/quantize.py         -> _moshi/utils/quantize.py
 
-Each modification is documented inline with a ``# vllm-omni:`` comment
-directly above the changed line so re-syncing against upstream is mechanical.
+    (The exact closure is to be confirmed by ``pydeps`` or manual import
+    tracing at vendoring time.)
 
-Do not edit vendored files for any reason other than (a) a fresh re-sync
-against a newer upstream commit, (b) the three classes of changes listed
-above, or (c) quantization integration points needed by vLLM-Omni. All other
-changes should go into the wrapping classes (``personaplex_unified.py``,
-``personaplex_mimi_decoder.py``) instead.
+Upstream provenance
+-------------------
+
+    Repository   : https://github.com/NVIDIA/personaplex
+    Subdirectory : moshi/moshi/
+    Commit hash  : TBD — to be frozen at vendoring time (Phase 2).
+    License      : see upstream repository; expected MIT, inherited from
+                   https://github.com/kyutai-labs/moshi
+
+Modifications vs. upstream (applied in Phase 2 only)
+----------------------------------------------------
+
+Phase 1 does not modify upstream — we import the installed package as-is.
+
+Phase 2 will make the following targeted deltas, each marked with a
+``# vllm-omni:`` comment directly above the changed line so future re-syncs
+against upstream are mechanical:
+
+1. ``CUDAGraphed(...)`` wrappers stripped from ``LMGen._init_streaming_state``
+   and replaced with plain Python calls. vLLM-Omni manages CUDA graphs and
+   ``torch.compile`` itself via ``CUDAGraphWrapper``, and the vendored loop
+   runs inside our ``OmniGPUModelRunner``.
+
+2. ``loaders._lm_kwargs`` dict replaced by lookups into ``PersonaPlexConfig``
+   (see ``../configuration_personaplex.py``), so a single source of truth
+   for hyperparameters lives next to the vLLM-Omni model class.
+
+3. File-level imports retargeted from ``moshi.xxx`` to ``._xxx`` /
+   ``.modules.xxx`` / ``.quantization.xxx`` so the subpackage is
+   self-contained and does not require the NVIDIA pip package at runtime
+   on the robot.
+
+4. Any additional quantization integration points needed for int4/int8
+   Orin Nano deployment (to be specified when that phase starts).
+
+Do-not-touch policy
+-------------------
+
+Outside of the four classes of modifications above, vendored files should
+not be edited. Workarounds, glue, and PersonaPlex-specific behavior belong
+in the wrapping classes (``../personaplex_unified.py``,
+``../personaplex_mimi_decoder.py``) or in new helper modules alongside
+``__init__.py`` — never inside the vendored sources.

@@ -14,13 +14,16 @@ Each ``forward()`` call corresponds to **one Moshi frame** (80 ms):
 4. Write the Moshi-audio rows into ``OmniOutput.multimodal_outputs`` so that
    stage 1 (``PersonaPlexMimiDecoder``) can pick them up at end-of-turn.
 
-**Status:** skeleton. The actual forward path depends on the vendored
-``_moshi.lm.LMModel`` which has not yet been dropped in. See
-``_moshi/NOTICE.txt`` and ``design/personaplex/12-dgxe-findings.md``.
+**Status:** skeleton — Phase 1 thin-shim over NVIDIA's installed ``moshi``
+package. ``_ensure_lm_model_loaded()`` constructs a real
+``moshi.models.lm.LMModel`` via ``_moshi.build_lm_model``, which wraps
+NVIDIA's ``get_moshi_lm`` factory (applying the two mandatory weight
+patches). The frame-level ``forward()`` loop is still TBD; calling it today
+raises a clear ``NotImplementedError`` so CI can at least verify the
+registry entry, import path, and ``configuration_personaplex.py`` typing.
 
-Until the vendoring lands, calling ``forward()`` raises a clear
-``NotImplementedError`` so CI can at least verify the registry entry, import
-path, and ``configuration_personaplex.py`` typing.
+See ``_moshi/__init__.py``, ``_moshi/NOTICE.txt`` and
+``design/personaplex/12-dgxe-findings.md`` §"Two-phase execution".
 """
 
 from __future__ import annotations
@@ -115,8 +118,89 @@ class PersonaPlexUnifiedForConditionalGeneration(nn.Module):
         # keyed by request id here.
         self._frames_buffer: dict[str, torch.Tensor] = {}
 
-        self._lm_model = None  # vendored LMModel instance, set on first forward
+        self._lm_model = None  # real ``moshi.models.lm.LMModel`` set by _ensure_lm_model_loaded
         self._prefix = prefix
+
+    # -- Lazy real-model loader ----------------------------------------------
+
+    def _locate_main_safetensors(self) -> str:
+        """Find the main PersonaPlex ``model.safetensors`` file.
+
+        NVIDIA's ``get_moshi_lm`` accepts either a single safetensors file or
+        a safetensors index; we prefer whichever of
+        ``model.safetensors`` / ``model.safetensors.index.json`` exists in
+        the checkpoint dir, matching the ``nvidia/personaplex-7b-v1`` layout
+        observed on dgxe.
+        """
+        import glob
+
+        model_path: str = self.vllm_config.model_config.model
+        if os.path.isfile(model_path):
+            return model_path
+
+        candidates = [
+            os.path.join(model_path, "model.safetensors"),
+            os.path.join(model_path, "model.safetensors.index.json"),
+        ]
+        for cand in candidates:
+            if os.path.exists(cand):
+                return cand
+
+        # Fall back to any ``*.safetensors`` that is NOT a Mimi tokenizer file.
+        extras = sorted(
+            p for p in glob.glob(os.path.join(model_path, "*.safetensors"))
+            if not os.path.basename(p).startswith("tokenizer-")
+        )
+        if extras:
+            return extras[0]
+
+        raise FileNotFoundError(
+            f"PersonaPlexUnified: no main LMModel safetensors file found in "
+            f"{model_path!r}. Expected ``model.safetensors`` or "
+            f"``model.safetensors.index.json`` (see "
+            f"design/personaplex/12-dgxe-findings.md)."
+        )
+
+    def _ensure_lm_model_loaded(self) -> Any:
+        """Construct NVIDIA's real ``LMModel`` on first use.
+
+        Wraps ``_moshi.build_lm_model`` (which in turn calls
+        ``moshi.models.loaders.get_moshi_lm``). The factory applies the two
+        PersonaPlex-specific weight patches:
+
+        1. Depformer ``self_attn`` in/out projection shape expand
+           (``[1, 1, D, 3D]`` → ``[dep_q, 1, D, 3D]``).
+        2. Copy keys ``0..7 → 8..15`` for ``depformer_in``, ``depformer_emb``,
+           ``linears``, and the depformer gating/attention projections.
+
+        Both patches happen before ``load_state_dict(..., strict=False,
+        assign=True)``, so callers do not need to worry about either.
+
+        This method is idempotent and is safe to call from ``forward()``.
+        It raises ``ImportError`` if the ``moshi`` package is not installed
+        (Phase 1 dgxe requirement — see ``_moshi/NOTICE.txt``).
+        """
+        if self._lm_model is not None:
+            return self._lm_model
+
+        from ._moshi import build_lm_model
+
+        weights_path = self._locate_main_safetensors()
+        device = self.vllm_config.device_config.device
+        # bf16 matches NVIDIA's reference dgxe deployment; Orin Nano int4
+        # quantization happens as a follow-up pass.
+        self._lm_model = build_lm_model(
+            weights_path,
+            device=device,
+            dtype=torch.bfloat16,
+        )
+        logger.info(
+            "PersonaPlexUnified: built real LMModel from %s (device=%s, "
+            "dim=%d, n_q=%d, dep_q=%d).",
+            weights_path, device,
+            self.lm_kwargs.dim, self.lm_kwargs.n_q, self.lm_kwargs.dep_q,
+        )
+        return self._lm_model
 
     # -- Runner interface stubs ----------------------------------------------
 
@@ -174,11 +258,18 @@ class PersonaPlexUnifiedForConditionalGeneration(nn.Module):
                 multimodal_outputs={"moshi_audio_codes": moshi_half},
             )
         """
+        # Build the real LMModel on first forward; after that
+        # ``self._lm_model`` is the NVIDIA ``moshi.models.lm.LMModel`` instance.
+        _ = self._ensure_lm_model_loaded()
         raise NotImplementedError(
-            "PersonaPlexUnifiedForConditionalGeneration.forward: the vendored "
-            "_moshi.lm.LMModel is not yet present. Drop the NVIDIA sources "
-            "under vllm_omni/model_executor/models/personaplex/_moshi/ and "
-            "follow design/personaplex/11-work-breakdown.md step 5a+9+11."
+            "PersonaPlexUnifiedForConditionalGeneration.forward: per-frame "
+            "Helium + Depformer wiring is not yet implemented. The Phase 1 "
+            "thin-shim (_moshi/__init__.py) exposes the real LMModel via "
+            "_ensure_lm_model_loaded(); the next step is to wire "
+            "forward_embeddings + the 16-step forward_depformer loop into "
+            "this method. See design/personaplex/11-work-breakdown.md steps "
+            "9 and 11 and design/personaplex/12-dgxe-findings.md §\"Two-"
+            "phase execution\"."
         )
 
     def compute_logits(
