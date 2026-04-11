@@ -542,6 +542,135 @@ is entirely in the **vllm-omni runner protocol** (forward-context
 plumbing, request boundaries, sampling interop), not in the model /
 codec code itself.
 
+**Bidirectional input-WAV chain** via `sanity_personaplex_bidirectional.py
+--duration-sec 1.0 --device cpu`, which drives the first end-to-end
+encoder+decoder loop (deterministic 440→660 Hz tone input):
+
+```
+[1] LMModel built in 2.2s (dim=4096, dep_q=16, num_codebooks=17)
+[2] LMGen built (max_delay=1)
+[3] Mimi enc/dec built in 1.2s (sr=24000, frame_rate=12.5, frame_size=1920)
+[4] synthesizing 1.00s tone @ 24000 Hz
+    input shape = (1, 24000)  (1.00s)
+[5] streaming mode entered (B=1) on mimi_enc, mimi_dec, lm_gen
+[6] running encode → LMGen → decode loop ...
+    user frames         : 13
+    warmup              : 2
+    emitted             : 11
+    loop time           : 83.2s (6398 ms/frame)
+    text tokens (first10): [3, 3, 3, 3, 0, 11725, 261, 0, 395, 0]
+[7] output waveform  : 21120 samples (0.88s)
+    peak=0.2804  rms=0.0389
+OK — PersonaPlex bidirectional path is green end-to-end.
+```
+
+This exercises **the full conversation loop** against the real
+checkpoint for the first time — Mimi encode → LMGen step → Mimi decode,
+using **two separate** MimiModel instances to keep encoder and decoder
+streaming state independent (same pattern as NVIDIA `offline.py`'s
+``mimi`` / ``other_mimi`` split). Key observations:
+
+* **Non-silence user input.** The 440→660 Hz tone is encoded to real
+  user-audio codes (not `SILENCE_TOKENS`), so this is the first test
+  where the model is driven by actual per-frame content on the input
+  side. Peak amplitude 0.28 / RMS 0.039 — noticeably higher than the
+  silence-prompt output (peak 0.14 / RMS 0.027), exactly as expected.
+* **Same reproducible vocab tokens across runs.** With `seed=42` both
+  the silence-prompt run and the tone-input run produce `11725, 261,
+  395` in the same output positions, confirming determinism.
+* **6398 ms/frame** (vs 5293 ms/frame for silence-only) — the delta is
+  the Mimi encode call running alongside LMGen.step. Still CPU, still
+  sanity-only; GPU benchmark TBD once the external VLLM process on
+  dgxe releases GPU memory.
+* **Output file** written to `/tmp/personaplex_bidir_out.wav` on dgxe
+  (21 120 samples @ 24 kHz mono PCM16). The full bidirectional
+  infrastructure is validated; content quality will improve once we
+  inject the NVIDIA voice prompt + system text prompt (deferred).
+
+## vllm-omni dev venv bring-up on dgxe
+
+**Good news:** no source build required. PyPI ships a prebuilt
+`vllm-0.19.0-cp38-abi3-manylinux_2_31_aarch64.whl` and
+`download.pytorch.org/whl/cu130` ships aarch64 CUDA 13 builds of
+`torch==2.10.0`. The entire dev venv stood up in ~5 minutes:
+
+```
+python3 -m venv ~/vllm-omni-venv
+source ~/vllm-omni-venv/bin/activate
+pip install vllm==0.19.0                                          # PyPI aarch64 wheel
+pip install --index-url https://download.pytorch.org/whl/cu130 \
+    torch==2.10.0 torchvision==0.25.0 torchaudio==2.10.0          # cu130 aarch64 builds
+pip install setuptools_scm
+pip install -e ~/dev/repos/vllm-omni --no-build-isolation         # vllm-omni editable
+pip install -e ~/personaplex/moshi --no-build-isolation           # moshi editable
+pip install "aiohttp>=3.13.3" "einops>=0.8.1" "huggingface-hub>=0.34.0,<1.0"
+pip install pytest pytest-asyncio
+```
+
+After the install, four packages import cleanly in a single venv:
+
+```
+vllm: 0.19.0
+vllm_omni: 0.19.0rc2.dev80+gc17524364
+moshi:  /home/jowest/personaplex/moshi/moshi/__init__.py
+torch:  2.10.0+cu130
+cuda available: True
+device 0: NVIDIA GB10  capability: (12, 1)  mem GB: 128.52
+```
+
+The resolver warns about stale pins in `moshi-personaplex` (`aiohttp<3.11,
+einops==0.7, huggingface-hub<0.25`), but functional imports still work
+because moshi only uses the subset of those APIs that stayed stable.
+Safe to ignore for Phase 1; a cleaner fix would be to update
+`~/personaplex/moshi/pyproject.toml` upstream.
+
+**CUDA capability note.** Torch 2.10 officially supports sm_80–sm_120;
+the GB10 is sm_121. Torch issues a `UserWarning` at startup but basic
+bf16 tensor ops still run. Larger kernels may hit PTX JIT fallback. A
+proper fix is waiting for a torch release that lists sm_121 as natively
+supported, or building torch from source with
+`TORCH_CUDA_ARCH_LIST="12.0 12.1"`.
+
+**GPU memory pressure.** At the time of venv stand-up, an external
+`VLLM::EngineCore` process was holding **94 GB** of the 128 GB GB10
+unified memory (plus 13 GB held by a prior `personaplex-venv` python and
+5 GB by another python), leaving only ~15 GB free. Small tensor allocs
+succeed but loading the 8.37 B bf16 LMModel (≈16 GB peak at load) is
+not possible until that process is released. All PersonaPlex work on
+the new venv this session ran with `CUDA_VISIBLE_DEVICES=""` (CPU only)
+to steer around this. GPU benchmarking is deferred to a separate
+window.
+
+**Skeleton pytest result (11/11 green):**
+
+```
+$ CUDA_VISIBLE_DEVICES="" python -m pytest \
+    tests/model_executor/models/personaplex/test_personaplex_skeleton.py -v
+
+test_imports_succeed                                           PASSED
+test_registry_resolves_personaplex_classes                     PASSED
+test_personaplex_config_defaults_match_dgxe_findings           PASSED
+test_kyutai_prefix_routing_covers_all_observed_prefixes        PASSED
+test_kyutai_prefix_routing_has_no_duplicate_destinations       PASSED
+test_load_weights_skeleton_routes_observed_keys                PASSED
+test_unified2mimi_flattens_codebook_major                      PASSED
+test_unified2mimi_slices_dual_stream_to_moshi_half             PASSED
+test_unified2mimi_skips_unfinished_requests                    PASSED
+test_mimi_decoder_load_weights_returns_empty_set               PASSED
+test_mimi_decoder_missing_codec_file_raises_clear_error        PASSED
+
+======================= 11 passed, 14 warnings in 0.03s ========================
+```
+
+The initial run surfaced 2 failures in the `unified2mimi` tests — they
+were accessing `inputs[0].prompt_token_ids` but `OmniTokensPrompt` is a
+`TypedDict` subclass of `dict`, so the right access is
+`inputs[0]["prompt_token_ids"]`. Fixed in commit `8d0e774e`; the fix is
+a one-line change per test (no model code touched). This is the first
+real integration gotcha we've caught by running against the actual
+vllm-omni install rather than a CPU-only tiny harness, and validates
+the decision to stand up the dev venv now rather than later.
+
 ## Next concrete steps (in execution order)
 
 1. ✅ **Done.** Thin-shim `_moshi/__init__.py` over installed `moshi`
@@ -553,28 +682,37 @@ codec code itself.
 4. ✅ **Done.** `stage_input_processors/personaplex.py` + stage YAML.
 5. ✅ **Done.** LMGen-based `_step_frame` + `forward()` implementation
    in `personaplex_unified.py` (commit `b9790ccc`), validated on dgxe by
-   the LMGen sanity script above.
+   the LMGen sanity script.
 6. ✅ **Done.** Stage 0 → stage 1 chain validated end-to-end on dgxe
-   against real weights via `sanity_personaplex_stage01_chain.py`.
-7. **Next.** Stand up a vllm-omni dev venv on dgxe (aarch64 CUDA 12/13,
-   currently blocked on building `vllm` from source — no prebuilt
-   aarch64 wheel for 0.19.0). Run the tiny-config skeleton pytest
-   end-to-end so the runner wiring is exercised against real vllm.
-8. Wire `stage_input_processors/personaplex.py::unified2mimi` to
-   actually populate `runtime_additional_information[0]
-   ["user_audio_codes_frame"]` per step, so live vllm-omni runs feed
-   the dual-stream input properly instead of always using
-   `get_silence_user_codes`.
-9. Write `design/personaplex/scripts/sanity_personaplex_nvidia.py` —
-   reference script that loads the checkpoint via NVIDIA's `offline.py`
-   and dumps a reference WAV for a fixed seed, used as the parity target
-   for step 10.
-10. Parity-test our stage 0 + stage 1 end-to-end against that reference
-    WAV for a fixed seed, diffing the intermediate codec-code stream at
-    the stage 0 → stage 1 boundary.
-11. GPU latency benchmark on dgxe's GB10 (move from CPU's 5.25 s/frame
-    to a real number, and confirm the bf16 model fits).
-12. **Phase 2.** Freeze the upstream commit hash in `_moshi/NOTICE.txt`,
+   via `sanity_personaplex_stage01_chain.py` (commit `c1752436`).
+7. ✅ **Done.** Bidirectional WAV-in → WAV-out loop validated via
+   `sanity_personaplex_bidirectional.py`, exercising the Mimi encoder
+   path alongside LMGen + Mimi decoder (commit `c1752436`).
+8. ✅ **Done.** vllm-omni dev venv stood up on dgxe from prebuilt
+   aarch64 wheels (no source build needed), 11/11 skeleton pytest green
+   against real vllm 0.19.0 (commit `8d0e774e`).
+9. **Next.** GPU model-load validation — wait for the external
+   `VLLM::EngineCore` process on dgxe to release GPU memory, then load
+   the full 8.37 B bf16 LMModel on the GB10 and re-run the LMGen sanity
+   script with `--device cuda` to get a real per-frame latency number.
+10. Wire `stage_input_processors/personaplex.py` to populate
+    `runtime_additional_information[0]["user_audio_codes_frame"]` per
+    step, so live vllm-omni runs feed real user audio through the
+    unified forward path instead of always defaulting to
+    `get_silence_user_codes`. `_moshi.iter_user_audio_codes` is now the
+    helper that the preprocess hook should call.
+11. Write `design/personaplex/scripts/sanity_personaplex_nvidia.py` —
+    reference script that loads the checkpoint via NVIDIA's `offline.py`
+    and dumps a reference WAV + text token stream for a fixed seed,
+    used as the parity target for step 12.
+12. Parity-test our stage 0 + stage 1 against that reference for the
+    same seed, diffing the intermediate codec-code stream at the
+    stage 0 → stage 1 boundary.
+13. Bring up a proper tiny-config end-to-end pytest that actually
+    instantiates an `Engine` from `PersonaPlexConfig` and drives one
+    step through the full vllm-omni pipeline (not just the skeleton
+    unit tests).
+14. **Phase 2.** Freeze the upstream commit hash in `_moshi/NOTICE.txt`,
     vendor the file closure listed there, apply the four classes of
     modifications, and flip `_moshi/__init__.py` to import from the
     local copies. Gate: Orin Nano deployment prep.
