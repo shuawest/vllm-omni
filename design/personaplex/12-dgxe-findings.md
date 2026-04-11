@@ -456,9 +456,91 @@ patches inside `get_moshi_lm` (depformer self_attn shape expand + copy
 `0..7 → 8..15`) apply cleanly with `copy_missing_weights=True`.
 
 This is the evidence Phase 1 is on the right track. The next failure mode
-is wiring the per-frame `forward_embeddings` + 16-step `forward_depformer`
-loop into `personaplex_unified.forward()`; the model + codec bring-up
-itself is no longer a risk.
+was wiring the per-frame forward loop into `personaplex_unified.forward()`
+— covered by the LMGen + chain smoke tests below.
+
+**`_moshi.build_lm_gen` + LMGen streaming** against the same checkpoint,
+via `design/personaplex/scripts/sanity_personaplex_lmgen.py --num-frames 20`:
+
+```
+[1] LMModel built in 2.0s
+    dim=4096, n_q=16, dep_q=16, num_codebooks=17, params=8,371,408,896
+[2] LMGen built in 0.01s
+    max_delay=1, temp=0.8, temp_text=0.7, top_k=250, top_k_text=25
+[3] silence user codes shape=(1, 8, 1)
+    values=[948, 243, 1178, 546, 1736, 1030, 1978, 2008]
+[4] streaming mode entered (batch_size=1)
+--- first pass: stepping 20 frames ---
+    warmup (delay fill)    : 2 frames
+    emitted                : 18 frames
+    step latency (mean)    : 5249.5 ms/frame    (CPU bf16, sanity only)
+    text tokens (first 10) : [3, 3, 3, 0, 11725, 261, 3, 3, 0, 395]
+    audio min/max (first 5): [(243,1744),(127,1744),(243,1744),(243,2008),(168,2005)]
+OK — PersonaPlex stage-0 LMGen path is green end-to-end.
+```
+
+Key observations from the LMGen run:
+
+* **`max_delay=1`** — PersonaPlex's delay pipeline fills in just 2 frames
+  of warmup, much less than the 8-frame worst case I was planning around.
+  `_step_frame` returns `None` for frames 0 and 1, then `[1, 17, 1]` output
+  columns from frame 2 onward.
+* **Real text tokens**, not just padding — `11725`, `261`, `395`, `419`,
+  `286`, `266` are all valid Helium vocab IDs (`text_card=32000`), proof
+  that the 16-step depformer loop is actually running and the sampler is
+  drawing from the full text stream distribution.
+* **Audio codes always in `[0, card=2048)`** across all 18 emitted frames
+  on both the Moshi-audio rows `[1..8]` and the user-audio rows `[9..16]`.
+* **`--reset-midway` works** — calling `lm_gen.reset_streaming()` between
+  two passes produces the same 2-warmup + 8-emit pattern on the second
+  pass, confirming the request-boundary code path in
+  `PersonaPlexUnifiedForConditionalGeneration._reset_for_new_request`.
+* **5.25 s/frame on CPU** is obviously not real-time; CPU is for sanity
+  only. GPU latency TBD once the vllm-omni dev venv is up.
+
+**Stage 0 → stage 1 chain** via `sanity_personaplex_stage01_chain.py
+--num-frames 20 --save-wav /tmp/personaplex_stage01_chain.wav`:
+
+```
+[1] LMModel built in 2.6s (dim=4096, dep_q=16, num_codebooks=17)
+[2] LMGen built (max_delay=1)
+[3] Mimi codec built in 0.6s (sr=24000, frame_rate=12.5, num_codebooks=8)
+[4] streaming mode entered (batch_size=1)
+--- stepping 20 frames ---
+    warmup frames        : 2
+    emitted frames       : 18
+    text tokens (first10): [3, 3, 0, 11725, 261, 3, 0, 419, 286, 266]
+[5] stacked codes : shape=(1, 8, 18), min=30, max=2008
+[6] running MimiModel.decode on [1, 8, 18] ...
+    mimi decode time     : 0.84s
+    waveform shape       : (1, 1, 34560)
+    samples              : 34560 (expected ≈ 34560)
+[7] waveform stats   : peak=0.1377, rms=0.0265, duration=1.44s
+[8] wrote WAV        : /tmp/personaplex_stage01_chain.wav
+OK — PersonaPlex stage 0 → 1 chain is green end-to-end.
+```
+
+This is the first test that exercises the **full PersonaPlex stack**
+against the real checkpoint on a single machine, with zero `vllm` or
+`vllm_omni` install required:
+
+1. Helium + Depformer sample 18 frames from silence user audio.
+2. The `[1, 8, 18]` Moshi-audio-code tensor is handed directly to the
+   same `MimiModel` instance `personaplex_mimi_decoder.py` will use at
+   runtime.
+3. `MimiModel.decode` returns `[1, 1, 34560]` float32 samples — exactly
+   `18 × (24000 / 12.5) = 34560`, confirming the frame-rate contract.
+4. Waveform is finite, peak `0.138`, RMS `0.027` — reasonable amplitude
+   for a decoded silence-user prompt (low-energy but non-trivial, as
+   expected from an un-primed TTS model with temperature sampling).
+5. `--save-wav` writes a playable 16-bit PCM WAV via stdlib `wave`
+   (listening on dgxe is future work, but the file is valid).
+
+**Net result:** stage 0, stage 1, and the glue tensor shapes between
+them are all validated against real weights. The remaining risk surface
+is entirely in the **vllm-omni runner protocol** (forward-context
+plumbing, request boundaries, sampling interop), not in the model /
+codec code itself.
 
 ## Next concrete steps (in execution order)
 
@@ -469,25 +551,30 @@ itself is no longer a risk.
 3. ✅ **Done.** `personaplex_unified.py` + `personaplex_mimi_decoder.py`
    skeletons + registry entry.
 4. ✅ **Done.** `stage_input_processors/personaplex.py` + stage YAML.
-5. **Next.** Wire `LMModel.forward_embeddings` into
-   `PersonaPlexUnifiedForConditionalGeneration.forward()` prefill path
-   (Helium main transformer only, no depformer loop yet). Target: get a
-   bf16 hidden-state tensor out for a synthetic `[B, 17, T]` code input
-   and diff against NVIDIA's offline example on the same input.
-6. Wire the 16-step `forward_depformer(cb_index, sequence, transformer_out)`
-   loop and emit `multimodal_outputs["moshi_audio_codes"]` on the
-   Moshi-audio half (rows `[0..7]`).
-7. Stand up a vllm-omni dev venv on dgxe (aarch64 CUDA 12/13, currently
-   blocked on building `vllm` from source — no prebuilt aarch64 wheel for
-   0.19.0). Run the tiny-config skeleton pytest end-to-end.
-8. Write `design/personaplex/scripts/sanity_personaplex_nvidia.py` —
-   reference script that loads the checkpoint via NVIDIA's offline example
+5. ✅ **Done.** LMGen-based `_step_frame` + `forward()` implementation
+   in `personaplex_unified.py` (commit `b9790ccc`), validated on dgxe by
+   the LMGen sanity script above.
+6. ✅ **Done.** Stage 0 → stage 1 chain validated end-to-end on dgxe
+   against real weights via `sanity_personaplex_stage01_chain.py`.
+7. **Next.** Stand up a vllm-omni dev venv on dgxe (aarch64 CUDA 12/13,
+   currently blocked on building `vllm` from source — no prebuilt
+   aarch64 wheel for 0.19.0). Run the tiny-config skeleton pytest
+   end-to-end so the runner wiring is exercised against real vllm.
+8. Wire `stage_input_processors/personaplex.py::unified2mimi` to
+   actually populate `runtime_additional_information[0]
+   ["user_audio_codes_frame"]` per step, so live vllm-omni runs feed
+   the dual-stream input properly instead of always using
+   `get_silence_user_codes`.
+9. Write `design/personaplex/scripts/sanity_personaplex_nvidia.py` —
+   reference script that loads the checkpoint via NVIDIA's `offline.py`
    and dumps a reference WAV for a fixed seed, used as the parity target
-   for step 9.
-9. Parity-test our stage 0 + stage 1 end-to-end against that reference WAV
-   for a fixed seed, diffing the intermediate codec-code stream at the
-   stage 0 → stage 1 boundary.
-10. **Phase 2.** Freeze the upstream commit hash in `_moshi/NOTICE.txt`,
+   for step 10.
+10. Parity-test our stage 0 + stage 1 end-to-end against that reference
+    WAV for a fixed seed, diffing the intermediate codec-code stream at
+    the stage 0 → stage 1 boundary.
+11. GPU latency benchmark on dgxe's GB10 (move from CPU's 5.25 s/frame
+    to a real number, and confirm the bf16 model fits).
+12. **Phase 2.** Freeze the upstream commit hash in `_moshi/NOTICE.txt`,
     vendor the file closure listed there, apply the four classes of
     modifications, and flip `_moshi/__init__.py` to import from the
     local copies. Gate: Orin Nano deployment prep.
