@@ -36,17 +36,32 @@ instead), so the gap between this script and a real engine boot is
 essentially the multiprocess stage plumbing and the sampler loop,
 neither of which the PersonaPlex model classes own.
 
-**Environment:** runs in the vllm-omni dev venv on dgxe with
-``CUDA_VISIBLE_DEVICES=""`` to force CPU. No ``vllm-omni serve``
-required. The model weights are real — loading ~8.37 GB of bf16
-parameters — so expect ~1 minute of load time on CPU.
+**Environment.** Device is chosen by ``PERSONAPLEX_DEVICE`` (``cuda``
+or ``cpu``), defaulting to ``cuda`` when available. On dgxe we
+historically drove this with ``CUDA_VISIBLE_DEVICES=""`` to force CPU
+(~60–90 s load, slow but deterministic and debuggable). On orinw
+(Jetson Orin Nano Super, 8 GB unified memory) we want ``cuda`` — the
+whole point of the int4 quant work is to prove the model fits and
+runs on the iGPU. The script prints peak tensor-allocator memory at
+the end so you can eyeball the 8 GB budget.
+
+The weights are real — ~8.37 GB bf16 or ~5.05 GB int4 depending on
+what ``_moshi/__init__.py:build_lm_model`` picks up from the model
+directory — so load time is non-trivial either way.
 
 Usage::
 
+    # dgxe, CPU, bf16 baseline
     source ~/vllm-omni-venv/bin/activate
     cd ~/dev/repos/vllm-omni
-    CUDA_VISIBLE_DEVICES="" python \\
+    CUDA_VISIBLE_DEVICES="" PERSONAPLEX_DEVICE=cpu python \\
         design/personaplex/scripts/sanity_personaplex_live_forward.py
+
+    # orinw, iGPU, int4 quant (inside the published container)
+    docker run --rm -it --runtime nvidia \\
+        -v /path/to/hf-cache:/root/.cache/huggingface \\
+        ghcr.io/shuawest/vllm-omni-orin:latest \\
+        python3 /opt/vllm-omni/design/personaplex/scripts/sanity_personaplex_live_forward.py
 """
 
 from __future__ import annotations
@@ -55,6 +70,28 @@ import os
 import sys
 import time
 from pathlib import Path
+
+
+def _resolve_device():
+    """Pick a torch device from ``PERSONAPLEX_DEVICE`` / CUDA availability.
+
+    Precedence:
+
+    1. ``PERSONAPLEX_DEVICE`` env var ("cuda", "cuda:0", "cpu") — explicit wins.
+    2. ``torch.cuda.is_available()`` — auto-use GPU when present.
+    3. Fallback to "cpu".
+
+    Keeping this out of ``_build_vllm_config`` so the caller can reset
+    CUDA peak-memory stats before any allocations happen.
+    """
+    import torch
+
+    override = os.environ.get("PERSONAPLEX_DEVICE", "").strip()
+    if override:
+        return torch.device(override)
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    return torch.device("cpu")
 
 
 def _find_personaplex_snapshot() -> str:
@@ -68,7 +105,7 @@ def _find_personaplex_snapshot() -> str:
     return str(snapshots[-1])
 
 
-def _build_vllm_config(model_path: str) -> object:
+def _build_vllm_config(model_path: str, device) -> object:
     """Construct a minimal ``VllmConfig`` with a real ``PersonaPlexConfig``.
 
     vLLM's ``ModelConfig.__init__`` runs a lot of validation that requires a
@@ -95,7 +132,7 @@ def _build_vllm_config(model_path: str) -> object:
     # ``ModelConfig`` (which would try to contact HF and validate tokenizers).
     import types as _types
 
-    vllm_config = VllmConfig(device_config=DeviceConfig(device=torch.device("cpu")))
+    vllm_config = VllmConfig(device_config=DeviceConfig(device=device))
     vllm_config.model_config = _types.SimpleNamespace(
         model=model_path,
         hf_config=hf_config,
@@ -162,11 +199,21 @@ def main() -> int:
     print("=" * 70)
 
     model_path = _find_personaplex_snapshot()
+    device = _resolve_device()
     print(f"snapshot    : {model_path}")
+    print(f"device      : {device}")
+    if device.type == "cuda":
+        # Zero the peak-memory counter *before* any allocations so the
+        # eventual ``max_memory_allocated()`` reading reflects exactly
+        # what this script touched — not whatever the interpreter warmup
+        # incidentally leaked onto the allocator.
+        torch.cuda.reset_peak_memory_stats(device)
+        free0, total0 = torch.cuda.mem_get_info(device)
+        print(f"              cuda free={free0 / 1e9:.2f} GB / total={total0 / 1e9:.2f} GB (pre-load)")
 
     # -- 1. Build config + model ------------------------------------------
     t0 = time.time()
-    vllm_config = _build_vllm_config(model_path)
+    vllm_config = _build_vllm_config(model_path, device)
     print(f"[1] VllmConfig built in {time.time() - t0:.2f}s (device={vllm_config.device_config.device})")
 
     from vllm_omni.model_executor.models.personaplex.personaplex_unified import (
@@ -190,8 +237,8 @@ def main() -> int:
     print("\n[3] first forward() — triggers lazy load of real LMModel + LMGen")
     print("    (this loads ~8.37 GB of bf16 weights; CPU ~60–90s)")
 
-    dummy_input_ids = torch.zeros(1, dtype=torch.long)
-    positions0 = torch.tensor([0], dtype=torch.long)
+    dummy_input_ids = torch.zeros(1, dtype=torch.long, device=device)
+    positions0 = torch.tensor([0], dtype=torch.long, device=device)
 
     t0 = time.time()
     out0 = model.forward(
@@ -211,8 +258,8 @@ def main() -> int:
 
     # -- 3. Second forward, feeding silence via runtime_additional_information
     print("\n[4] second forward() — explicit silence via runtime_ai")
-    silence_codes = _make_silence_user_codes_frame()
-    positions1 = torch.tensor([1], dtype=torch.long)
+    silence_codes = _make_silence_user_codes_frame().to(device)
+    positions1 = torch.tensor([1], dtype=torch.long, device=device)
     t0 = time.time()
     out1 = model.forward(
         input_ids=dummy_input_ids,
@@ -252,7 +299,7 @@ def main() -> int:
     assert encoded.dtype == torch.long
 
     # Now step one frame with those real codes.
-    positions2 = torch.tensor([2], dtype=torch.long)
+    positions2 = torch.tensor([2], dtype=torch.long, device=device)
     t0 = time.time()
     out2 = model.forward(
         input_ids=dummy_input_ids,
@@ -297,6 +344,34 @@ def main() -> int:
     print("    total forwards       : 3")
     print(f"    initial (load)       : {load_elapsed:.1f}s")
     print(f"    warmup frames seen   : {sum(1 for o in (out0, out1, out2) if o.multimodal_outputs['is_warmup_frame'])}")
+
+    # -- 7. Memory budget report (the whole point on orinw) ---------------
+    if device.type == "cuda":
+        # ``max_memory_allocated`` counts only tensors on the PyTorch
+        # caching allocator — it excludes the vLLM attention workspace
+        # and cudnn handles, but those are a rounding error next to the
+        # ~5 GB of int4 weights. ``mem_get_info`` gives us the actual
+        # VRAM / unified-memory headroom, which is what matters for the
+        # Orin Nano 8 GB budget check.
+        torch.cuda.synchronize(device)
+        peak_alloc = torch.cuda.max_memory_allocated(device)
+        peak_reserved = torch.cuda.max_memory_reserved(device)
+        free_now, total_now = torch.cuda.mem_get_info(device)
+        used_now = total_now - free_now
+        print("\n[8] CUDA memory budget")
+        print(f"    peak tensor alloc    : {peak_alloc / 1e9:6.2f} GB")
+        print(f"    peak tensor reserved : {peak_reserved / 1e9:6.2f} GB")
+        print(f"    device used (now)    : {used_now / 1e9:6.2f} GB")
+        print(f"    device free (now)    : {free_now / 1e9:6.2f} GB")
+        print(f"    device total         : {total_now / 1e9:6.2f} GB")
+        # 8 GB Orin Nano: anything above ~6.5 GB tensor-side is a red
+        # flag since the kernel + vLLM runtime + OS want headroom too.
+        budget_gb = float(os.environ.get("PERSONAPLEX_BUDGET_GB", "6.5"))
+        if peak_alloc / 1e9 > budget_gb:
+            print(
+                f"    [warn] peak tensor alloc {peak_alloc / 1e9:.2f} GB exceeds "
+                f"PERSONAPLEX_BUDGET_GB={budget_gb:.2f} GB — check the int4 loader path"
+            )
 
     print("\n" + "=" * 70)
     print("OK — live-forward path is green end-to-end.")
