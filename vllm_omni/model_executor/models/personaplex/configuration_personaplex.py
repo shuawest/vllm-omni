@@ -174,3 +174,26 @@ __all__ = [
     "PersonaPlexLMKwargs",
     "PersonaPlexMimiKwargs",
 ]
+
+
+# Register PersonaPlexConfig with HuggingFace's AutoConfig registry so that
+# ``transformers.AutoConfig.from_pretrained(snapshot_dir)`` succeeds when the
+# checkpoint's ``config.json`` contains ``{"model_type": "personaplex"}``.
+#
+# vLLM's ``ModelConfig`` constructor goes through ``AutoConfig.from_pretrained``
+# early in the stage-worker subprocess bring-up, so without this registration
+# the AsyncOmniEngine boot fails with:
+#
+#     ValueError: The checkpoint you are trying to load has model type
+#     `personaplex` but Transformers does not recognize this architecture.
+#
+# ``AutoConfig.register`` is idempotent as long as the class object is the
+# same; we wrap in a try/except so re-imports (e.g. in pytest sessions)
+# don't raise on the second registration.
+try:  # pragma: no cover -- trivial import-time side effect
+    from transformers import AutoConfig as _HFAutoConfig
+    _HFAutoConfig.register("personaplex", PersonaPlexConfig, exist_ok=True)
+except Exception:
+    # A failure here is non-fatal for unit tests that don't boot the
+    # AsyncOmniEngine and construct ``PersonaPlexConfig`` directly.
+    pass
