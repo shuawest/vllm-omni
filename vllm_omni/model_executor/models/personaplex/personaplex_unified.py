@@ -75,6 +75,10 @@ class PersonaPlexUnifiedForConditionalGeneration(nn.Module):
     has_preprocess = True          # embed user audio + voice prompt into the cache
     has_postprocess = False
     enable_update_additional_information = True
+    # PersonaPlex runs its own text+audio sampling inside ``_step_frame``
+    # (LMGen's internal temperature + top-k per stream). Tell the vllm-omni AR
+    # runner to skip its built-in sampler.
+    prefer_model_sampler = True
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
@@ -119,6 +123,9 @@ class PersonaPlexUnifiedForConditionalGeneration(nn.Module):
         self._frames_buffer: dict[str, torch.Tensor] = {}
 
         self._lm_model = None  # real ``moshi.models.lm.LMModel`` set by _ensure_lm_model_loaded
+        self._lm_gen = None    # NVIDIA ``LMGen`` wrapper that owns streaming state
+        self._streaming_active = False  # True once streaming_forever(B) has been called
+        self._frame_idx: int = 0        # Frames emitted for the current request
         self._prefix = prefix
 
     # -- Lazy real-model loader ----------------------------------------------
@@ -162,11 +169,11 @@ class PersonaPlexUnifiedForConditionalGeneration(nn.Module):
         )
 
     def _ensure_lm_model_loaded(self) -> Any:
-        """Construct NVIDIA's real ``LMModel`` on first use.
+        """Construct NVIDIA's real ``LMModel`` + ``LMGen`` on first use.
 
-        Wraps ``_moshi.build_lm_model`` (which in turn calls
-        ``moshi.models.loaders.get_moshi_lm``). The factory applies the two
-        PersonaPlex-specific weight patches:
+        Wraps ``_moshi.build_lm_model`` and ``_moshi.build_lm_gen`` (which
+        in turn call NVIDIA's ``get_moshi_lm`` / ``LMGen``). The factory
+        applies the two PersonaPlex-specific weight patches on LMModel:
 
         1. Depformer ``self_attn`` in/out projection shape expand
            (``[1, 1, D, 3D]`` → ``[dep_q, 1, D, 3D]``).
@@ -176,14 +183,19 @@ class PersonaPlexUnifiedForConditionalGeneration(nn.Module):
         Both patches happen before ``load_state_dict(..., strict=False,
         assign=True)``, so callers do not need to worry about either.
 
+        ``LMGen`` owns the per-frame streaming state (circular cache of
+        shape ``[B, num_codebooks, max_delay+3]``) and the sampling logic
+        — we reuse it verbatim rather than reimplement the delay
+        arithmetic.
+
         This method is idempotent and is safe to call from ``forward()``.
         It raises ``ImportError`` if the ``moshi`` package is not installed
         (Phase 1 dgxe requirement — see ``_moshi/NOTICE.txt``).
         """
-        if self._lm_model is not None:
+        if self._lm_model is not None and self._lm_gen is not None:
             return self._lm_model
 
-        from ._moshi import build_lm_model
+        from ._moshi import build_lm_gen, build_lm_model
 
         weights_path = self._locate_main_safetensors()
         device = self.vllm_config.device_config.device
@@ -194,13 +206,138 @@ class PersonaPlexUnifiedForConditionalGeneration(nn.Module):
             device=device,
             dtype=torch.bfloat16,
         )
+        self._lm_model.eval()
+
+        # LMGen wraps LMModel and adds streaming state. Sampling defaults
+        # mirror NVIDIA's ``offline.py`` reference (use_sampling=True,
+        # temp=0.8, top_k=250 for audio; temp_text=0.7, top_k_text=25 for
+        # text). Override via ``PersonaPlexConfig._sampling_defaults`` if
+        # present so YAML-driven configs can override without touching code.
+        hf_cfg = getattr(self.vllm_config.model_config, "hf_config", None)
+        sampling = getattr(hf_cfg, "_sampling_defaults", {}) or {}
+        mimi_kwargs = getattr(hf_cfg, "mimi_kwargs", None)
+        sample_rate = (
+            mimi_kwargs.sample_rate if mimi_kwargs is not None
+            else self.lm_kwargs_sample_rate_default()
+        )
+        frame_rate = (
+            mimi_kwargs.frame_rate if mimi_kwargs is not None
+            else 12.5
+        )
+        self._lm_gen = build_lm_gen(
+            self._lm_model,
+            device=device,
+            sample_rate=int(sample_rate),
+            frame_rate=float(frame_rate),
+            use_sampling=True,
+            temp=float(sampling.get("audio_temperature", 0.8)),
+            temp_text=float(sampling.get("text_temperature", 0.7)),
+            top_k=int(sampling.get("audio_top_k", 250)),
+            top_k_text=int(sampling.get("text_top_k", 25)),
+        )
         logger.info(
-            "PersonaPlexUnified: built real LMModel from %s (device=%s, "
-            "dim=%d, n_q=%d, dep_q=%d).",
+            "PersonaPlexUnified: built real LMModel + LMGen from %s "
+            "(device=%s, dim=%d, n_q=%d, dep_q=%d, sr=%d, frame_rate=%.2f).",
             weights_path, device,
             self.lm_kwargs.dim, self.lm_kwargs.n_q, self.lm_kwargs.dep_q,
+            int(sample_rate), float(frame_rate),
         )
         return self._lm_model
+
+    @staticmethod
+    def lm_kwargs_sample_rate_default() -> int:
+        """Default Mimi sample rate when no PersonaPlexConfig is attached."""
+        return 24_000
+
+    # -- LMGen streaming state management ------------------------------------
+
+    def _reset_for_new_request(self, batch_size: int = 1) -> None:
+        """Reset LMGen's streaming state at a request boundary.
+
+        ``LMGen.streaming_forever(B)`` must be called before the first
+        ``step()`` to allocate the circular cache. Subsequent requests call
+        ``reset_streaming()`` to zero out the offset without re-allocating.
+        """
+        assert self._lm_gen is not None, (
+            "LMGen not built — call _ensure_lm_model_loaded() first."
+        )
+        if not self._streaming_active:
+            self._lm_gen.streaming_forever(batch_size)
+            self._streaming_active = True
+        else:
+            self._lm_gen.reset_streaming()
+        self._frame_idx = 0
+
+    # -- Core frame-step helper (standalone-testable) ------------------------
+
+    @torch.no_grad()
+    def _step_frame(
+        self,
+        user_audio_codes: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor | None]:
+        """Run ONE Moshi frame (80 ms) through Helium + Depformer.
+
+        This is the pure computation helper — it only touches the LMGen
+        streaming state, so it can be called from a standalone dgxe test
+        script WITHOUT any vllm / vllm-omni runtime. ``forward()`` wraps
+        this with the vllm-omni runner contract.
+
+        Args:
+            user_audio_codes: ``[B, AUDIO_TOKENS_PER_STREAM=8, 1]`` long
+                tensor holding the 8 user-audio Mimi codebook entries for
+                this frame. If ``None``, we feed NVIDIA's ``SILENCE_TOKENS``
+                pattern (TTS-only mode — no user microphone).
+
+        Returns:
+            Dict with keys:
+              * ``"text_token"``: ``[B]`` long tensor (sampled text token
+                for this frame) or ``None`` during the warmup/delay phase.
+              * ``"moshi_audio_codes"``: ``[B, AUDIO_TOKENS_PER_STREAM=8]``
+                long tensor (sampled Moshi audio codes, rows ``[1..9]`` of
+                LMGen's output) or ``None`` during warmup.
+              * ``"is_warmup"``: bool — ``True`` if LMGen is still in its
+                delay-alignment phase (``offset <= max_delay``).
+        """
+        assert self._lm_gen is not None, (
+            "LMGen not built — call _ensure_lm_model_loaded() first."
+        )
+        assert self._streaming_active, (
+            "LMGen streaming state not initialized — call "
+            "_reset_for_new_request() before _step_frame()."
+        )
+
+        from ._moshi import get_silence_user_codes
+
+        device = self._lm_model.device
+        if user_audio_codes is None:
+            user_audio_codes = get_silence_user_codes(device, batch_size=1)
+        else:
+            user_audio_codes = user_audio_codes.to(device=device, dtype=torch.long)
+
+        # LMGen.step returns ``[B, num_codebooks=17, 1]`` or ``None`` during
+        # the first few (max_delay + 1) steps while the delayed codebook
+        # pipeline fills up.
+        tokens = self._lm_gen.step(input_tokens=user_audio_codes)
+        self._frame_idx += 1
+
+        if tokens is None:
+            return {
+                "text_token": None,
+                "moshi_audio_codes": None,
+                "is_warmup": True,
+            }
+
+        text_token = tokens[:, 0, 0]  # [B]
+        moshi_audio = tokens[
+            :,
+            1 : 1 + self.lm_kwargs.AUDIO_TOKENS_PER_STREAM,
+            0,
+        ]  # [B, 8]
+        return {
+            "text_token": text_token,
+            "moshi_audio_codes": moshi_audio,
+            "is_warmup": False,
+        }
 
     # -- Runner interface stubs ----------------------------------------------
 
@@ -231,45 +368,105 @@ class PersonaPlexUnifiedForConditionalGeneration(nn.Module):
         runtime_additional_information: list[dict[str, Any]] | None = None,
         **kwargs: Any,
     ) -> OmniOutput:
-        """Run one frame through Helium + Depformer.
+        """Run one Moshi frame through Helium + Depformer.
 
-        Pseudocode (implemented once the vendored LMModel lands)::
+        Each ``forward()`` call corresponds to exactly one Moshi frame
+        (80 ms at 12.5 Hz). Unlike a text LM, we do NOT iterate the AR loop
+        internally — the outer vllm-omni scheduler calls us once per frame
+        and we return one sampled text token + 8 Moshi-audio codebook entries.
 
-            lm = self._lm_model  # vendored _moshi.lm.LMModel
-            frame_input = self._read_cache_or_build_input(
-                input_ids, runtime_additional_information)
-            # frame_input: [B, num_codebooks == 17, 1]
-            embed = lm.embed_codes(frame_input)                # [B, 1, dim]
-            transformer_out, text_logits = lm.forward_embeddings(embed, positions)
-            text_token = self._sample_text(text_logits)
-            audio_tokens = []
-            prev_token = text_token                            # cb 0 input
-            for cb in range(self.lm_kwargs.dep_q):              # 16 steps
-                logits_cb = lm.forward_depformer(cb, prev_token, transformer_out)
-                token_cb = self._sample_audio(logits_cb)
-                audio_tokens.append(token_cb)
-                prev_token = token_cb
-            audio_tokens = torch.stack(audio_tokens, dim=1)     # [B, 16]
-            self._write_cache(text_token, audio_tokens, runtime_additional_information)
-            # Expose only the Moshi-audio half to downstream stages.
-            moshi_half = audio_tokens[:, : self.lm_kwargs.AUDIO_TOKENS_PER_STREAM]
-            return OmniOutput(
-                text_hidden_states=transformer_out,
-                multimodal_outputs={"moshi_audio_codes": moshi_half},
-            )
+        **Phase 1 limitations** (tracked as follow-up work):
+
+        1. **Batch size 1 only.** LMGen's streaming state is per-instance;
+           true batched inference would require one LMGen per sequence in
+           the batch, managed via ``runtime_additional_information``.
+        2. **No vLLM paged KV cache.** The LMModel's transformer layers use
+           NVIDIA's native ``StreamingContainer`` state, not vLLM's paged
+           attention. Acceptable for the single-user robot target; wiring
+           paged attention would require modifying LMModel's attention
+           modules.
+        3. **Reset heuristic.** We reset LMGen state when ``positions`` is
+           ``None`` or starts at zero. A more robust approach is a sentinel
+           in ``runtime_additional_information[0]["reset_stream"]``; we
+           honor both.
+
+        Args:
+            input_ids: Unused for PersonaPlex — the model consumes codec
+                codes, not text IDs, and those come via
+                ``runtime_additional_information[0]["user_audio_codes"]``
+                (optional; defaults to SILENCE_TOKENS). vllm-omni still
+                passes this through its standard interface.
+            positions: Used only to detect request boundaries (first frame
+                of a new request starts at position 0).
+            runtime_additional_information: List of per-request info dicts
+                from the vllm-omni runner. For batch size 1 we use entry
+                ``[0]``; higher batch sizes are not yet supported.
+
+        Returns:
+            ``OmniOutput`` with:
+              * ``text_hidden_states`` = ``None`` (we don't expose Helium's
+                intermediate state to the outer sampler; ``prefer_model_sampler``
+                is ``True``).
+              * ``multimodal_outputs["moshi_audio_codes"]`` = ``[1, 8]``
+                long tensor of this frame's Moshi audio codes. Stage 1
+                (``PersonaPlexMimiDecoder``) reads this key.
+              * ``next_token_id`` = ``[1]`` long tensor holding the sampled
+                text token for this frame (or a padding token during warmup).
         """
-        # Build the real LMModel on first forward; after that
-        # ``self._lm_model`` is the NVIDIA ``moshi.models.lm.LMModel`` instance.
-        _ = self._ensure_lm_model_loaded()
-        raise NotImplementedError(
-            "PersonaPlexUnifiedForConditionalGeneration.forward: per-frame "
-            "Helium + Depformer wiring is not yet implemented. The Phase 1 "
-            "thin-shim (_moshi/__init__.py) exposes the real LMModel via "
-            "_ensure_lm_model_loaded(); the next step is to wire "
-            "forward_embeddings + the 16-step forward_depformer loop into "
-            "this method. See design/personaplex/11-work-breakdown.md steps "
-            "9 and 11 and design/personaplex/12-dgxe-findings.md §\"Two-"
-            "phase execution\"."
+        self._ensure_lm_model_loaded()
+
+        runtime_ai_list: list[dict[str, Any]] = (
+            runtime_additional_information
+            or kwargs.get("runtime_additional_information")
+            or [{}]
+        )
+        req_info: dict[str, Any] = runtime_ai_list[0] if runtime_ai_list else {}
+
+        # Reset streaming state at request boundaries.
+        should_reset = bool(req_info.get("reset_stream", False))
+        if positions is not None and positions.numel() > 0:
+            # First position == 0 means first frame of a new request.
+            first_pos = int(positions.flatten()[0].item())
+            if first_pos == 0:
+                should_reset = True
+        if not self._streaming_active or should_reset:
+            self._reset_for_new_request(batch_size=1)
+
+        # Pull pre-encoded user-audio codes for this frame, if the
+        # stage-input processor prepared them. Shape must be
+        # ``[1, AUDIO_TOKENS_PER_STREAM=8, 1]``.
+        user_codes = req_info.get("user_audio_codes_frame")
+
+        step_result = self._step_frame(user_audio_codes=user_codes)
+
+        device = self._lm_model.device
+        if step_result["is_warmup"]:
+            # Emit a padding text token (text_padding_token_id from LMModel)
+            # and a silence audio column. The stage input processor will
+            # drop warmup frames (see stage_input_processors/personaplex.py).
+            pad_text = int(self._lm_model.text_padding_token_id)
+            next_text = torch.full((1,), pad_text, dtype=torch.long, device=device)
+            silence_audio = torch.zeros(
+                (1, self.lm_kwargs.AUDIO_TOKENS_PER_STREAM),
+                dtype=torch.long,
+                device=device,
+            )
+            return OmniOutput(
+                text_hidden_states=None,
+                multimodal_outputs={
+                    "moshi_audio_codes": silence_audio,
+                    "is_warmup_frame": True,
+                },
+                next_token_id=next_text,
+            )
+
+        return OmniOutput(
+            text_hidden_states=None,
+            multimodal_outputs={
+                "moshi_audio_codes": step_result["moshi_audio_codes"],
+                "is_warmup_frame": False,
+            },
+            next_token_id=step_result["text_token"],
         )
 
     def compute_logits(

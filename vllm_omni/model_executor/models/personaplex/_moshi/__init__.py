@@ -146,6 +146,108 @@ def build_mimi_codec(
     return codec
 
 
+def build_lm_gen(
+    lm_model: Any,
+    *,
+    device: Any,
+    sample_rate: int = 24_000,
+    frame_rate: float = 12.5,
+    use_sampling: bool = True,
+    temp: float = 0.8,
+    temp_text: float = 0.7,
+    top_k: int = 250,
+    top_k_text: int = 25,
+    **extra: Any,
+) -> Any:
+    """Construct NVIDIA's ``LMGen`` wrapper around a loaded ``LMModel``.
+
+    ``LMGen`` owns the per-frame streaming-state buffer (a circular cache
+    of shape ``[B, num_codebooks, max_delay + 3]``) that keeps the delayed
+    text + audio codebook sequence consistent across ``step()`` calls. It
+    also holds the custom sampling logic (temperature + top-k per stream)
+    and the inner depformer loop that emits the full audio column per
+    frame — replicating this from scratch would mean re-implementing
+    ~200 lines of subtle delay/position arithmetic, so we reuse it.
+
+    Args:
+        lm_model: A ``moshi.models.lm.LMModel`` instance, typically from
+            :func:`build_lm_model`. Must be in ``eval()`` mode.
+        device: Torch device for the internal streaming buffers. Should
+            match ``lm_model.device``.
+        sample_rate / frame_rate: Used by LMGen to compute the internal
+            ``frame_size`` for voice-prompt handling; default to
+            PersonaPlex's 24 kHz / 12.5 Hz layout.
+        use_sampling / temp / temp_text / top_k / top_k_text: Sampling
+            hyperparameters for the text and audio streams, matching
+            NVIDIA's ``offline.py`` defaults.
+        **extra: Forwarded as-is to ``LMGen.__init__`` for advanced
+            knobs (``audio_silence_frame_cnt``, ``report_loss``, etc.).
+
+    Returns:
+        A ready-to-use ``LMGen`` instance. Callers are responsible for
+        entering streaming mode (``lm_gen.streaming_forever(batch_size)``
+        or ``with lm_gen.streaming(batch_size): ...``) before calling
+        ``step()``.
+    """
+    try:
+        from moshi.models.lm import LMGen
+    except ImportError as e:
+        raise ImportError(
+            "PersonaPlex: cannot import ``moshi.models.lm.LMGen``. "
+            "Phase 1 requires the NVIDIA PersonaPlex fork of the moshi "
+            "package. See design/personaplex/12-dgxe-findings.md."
+        ) from e
+
+    assert not lm_model.training, (
+        "PersonaPlex build_lm_gen requires lm_model to be in eval() mode; "
+        "call lm_model.eval() before passing it in."
+    )
+    return LMGen(
+        lm_model,
+        device=device,
+        sample_rate=sample_rate,
+        frame_rate=frame_rate,
+        use_sampling=use_sampling,
+        temp=temp,
+        temp_text=temp_text,
+        top_k=top_k,
+        top_k_text=top_k_text,
+        **extra,
+    )
+
+
+def get_silence_user_codes(device: Any, batch_size: int = 1) -> Any:
+    """Return a one-frame silence user-audio code tensor.
+
+    PersonaPlex's unified AR stage always needs a user-audio input column
+    per frame (the model is dual-stream). In TTS-only mode we have no
+    actual user microphone, so we feed NVIDIA's hardcoded ``SILENCE_TOKENS``
+    pattern — the same constant LMGen itself uses for its
+    ``_encode_zero_frame`` helper. Shape matches ``prepare_step_input``
+    expectations: ``[B, AUDIO_TOKENS_PER_STREAM=8, 1]``.
+
+    Args:
+        device: Target torch device.
+        batch_size: Batch dimension; Phase 1 only exercises ``B=1``.
+
+    Returns:
+        ``torch.LongTensor`` of shape ``[batch_size, 8, 1]``.
+    """
+    try:
+        import torch
+
+        from moshi.models.lm import SILENCE_TOKENS
+    except ImportError as e:
+        raise ImportError(
+            "PersonaPlex: cannot import SILENCE_TOKENS from "
+            "``moshi.models.lm``. Phase 1 requires the NVIDIA PersonaPlex "
+            "fork. See design/personaplex/12-dgxe-findings.md."
+        ) from e
+
+    codes = torch.as_tensor(SILENCE_TOKENS, dtype=torch.long, device=device)
+    return codes.view(1, -1, 1).expand(batch_size, -1, 1).contiguous()
+
+
 def build_lm_model(
     weights_path: str,
     *,
@@ -209,4 +311,6 @@ __all__ = [
     "MimiModel",
     "build_mimi_codec",
     "build_lm_model",
+    "build_lm_gen",
+    "get_silence_user_codes",
 ]
