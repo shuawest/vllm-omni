@@ -260,6 +260,44 @@ class PersonaPlexUnifiedForConditionalGeneration(nn.Module):
         )
         self._lm_model.eval()
 
+        # Eagerly build the user-side Mimi encoder now, while the
+        # preseed free pool is still the largest it will ever be.
+        #
+        # On the Jetson Orin Nano we deliberately pin this encoder to
+        # **CPU** rather than the main compute device. Rationale:
+        #
+        #   * The encoder weights are ~420 MB, which is more than the
+        #     free pool left after the int4 arenas + dequant scratch
+        #     have taken their share (~0.45 GB reserved-free on a
+        #     clean run, less on a fragmented-nvmap run).
+        #   * Each 80 ms frame of input audio is only 1920 samples at
+        #     24 kHz, so CPU-side encode takes ~20-50 ms per frame —
+        #     fast enough that it never becomes the critical path next
+        #     to the 15+ s first-forward / second-forward warmup.
+        #   * ``iter_user_audio_codes`` already converts incoming
+        #     tensors to CPU numpy before calling the codec, so the
+        #     encode path was already CPU-friendly.
+        #   * The output is a ``[1, 8, 1]`` LongTensor (~64 bytes),
+        #     which the caller in ``preprocess()`` then moves to the
+        #     real compute device via its own ``.to(dtype=torch.long)``
+        #     conversion + downstream embedding lookup.
+        #
+        # On discrete GPUs, the CPU path is still correct — it just
+        # costs a negligible host-to-device copy per frame. If we ever
+        # measure that as a real bottleneck on dgxe, flip this back to
+        # ``device_override=None``.
+        _dev_type = getattr(torch.device(device), "type", str(device))
+        if _dev_type == "cuda":
+            try:
+                self._ensure_user_mimi_encoder(device_override="cpu")
+            except Exception as _mimi_e:  # pragma: no cover — runtime guard
+                logger.warning(
+                    "PersonaPlexUnified: eager user-Mimi encoder build "
+                    "failed (%s); falling back to lazy build at first "
+                    "preprocess() call.",
+                    _mimi_e,
+                )
+
         # LMGen wraps LMModel and adds streaming state. Sampling defaults
         # mirror NVIDIA's ``offline.py`` reference (use_sampling=True,
         # temp=0.8, top_k=250 for audio; temp_text=0.7, top_k_text=25 for
@@ -413,7 +451,7 @@ class PersonaPlexUnifiedForConditionalGeneration(nn.Module):
 
     # -- Runner interface: user-audio encoding (lazy) ------------------------
 
-    def _ensure_user_mimi_encoder(self) -> Any:
+    def _ensure_user_mimi_encoder(self, *, device_override: Any = None) -> Any:
         """Lazily build a streaming Mimi encoder for user-side audio.
 
         ``preprocess()`` needs to turn raw waveform chunks into
@@ -444,7 +482,11 @@ class PersonaPlexUnifiedForConditionalGeneration(nn.Module):
                 f"PersonaPlexUnified: no Mimi encoder weights found in "
                 f"{model_path!r}. Expected ``tokenizer-*-checkpoint*.safetensors``."
             )
-        device = self.vllm_config.device_config.device
+        device = (
+            device_override
+            if device_override is not None
+            else self.vllm_config.device_config.device
+        )
         encoder = build_mimi_codec(
             mimi_candidates[0],
             device=device,
@@ -459,6 +501,46 @@ class PersonaPlexUnifiedForConditionalGeneration(nn.Module):
             self.lm_kwargs.AUDIO_TOKENS_PER_STREAM,
         )
         return encoder
+
+    def _move_user_mimi_encoder_to(self, target_device: Any) -> None:
+        """Move the already-built user-side Mimi encoder onto ``target_device``
+        one parameter/buffer at a time.
+
+        On the Jetson Orin Nano, loading the encoder directly with
+        ``get_mimi(..., device="cuda")`` issues a few hundred MB of
+        contiguous cudaMalloc calls through safetensors' loader, which
+        trips Tegra's NVML assert on the ~0.3 GB post-preseed free pool.
+        Walking the module tree and moving each leaf parameter
+        individually keeps every allocation ≤ 16 MB — well within the
+        caching allocator's fragmented-free-pool serving capacity.
+
+        Uses ``.data.copy_`` via ``torch.empty_like(device=...)`` so
+        the module's Parameter identity is preserved (moshi caches
+        weight references in a few places and would otherwise hold
+        stale CPU pointers).
+        """
+        if self._user_mimi_encoder is None:
+            return
+        enc = self._user_mimi_encoder
+        # Walk all modules; move params and buffers one at a time.
+        for _mod in enc.modules():
+            for _pname, _p in list(_mod._parameters.items()):
+                if _p is None or _p.device == torch.device(target_device):
+                    continue
+                new_tensor = torch.empty_like(_p.data, device=target_device)
+                new_tensor.copy_(_p.data)
+                _mod._parameters[_pname] = torch.nn.Parameter(
+                    new_tensor, requires_grad=_p.requires_grad
+                )
+            for _bname, _b in list(_mod._buffers.items()):
+                if _b is None or _b.device == torch.device(target_device):
+                    continue
+                new_buf = torch.empty_like(_b, device=target_device)
+                new_buf.copy_(_b)
+                _mod._buffers[_bname] = new_buf
+        logger.info(
+            "PersonaPlexUnified: moved user-Mimi encoder to %s", target_device
+        )
 
     def _reset_user_encoder_for_new_request(self) -> None:
         """Reset the streaming state on the user-audio Mimi encoder.

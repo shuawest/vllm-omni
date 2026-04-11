@@ -147,23 +147,42 @@ ENV VLLM_OMNI_STAGE_CONFIGS=${COMMON_WORKDIR}/vllm-omni/vllm_omni/model_executor
 #   doesn't benefit from large workspaces, so this costs nothing in
 #   throughput but returns the ~32 MB to the allocator pool.
 #
-# PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True,max_split_size_mb:128,garbage_collection_threshold:0.6
-#   - expandable_segments:True  — lets the caching allocator grow a
-#     single reservation segment instead of fragmenting across many
-#     fixed-size blocks. Critical on the Orin because the underlying
-#     nvmap sysmem pool is ~952 MB and fragments badly under the
-#     ~1,100 per-module ``torch.empty`` calls of a pre-arena swap.
-#     (The Int4Arena in _quant_int4.py is the structural fix; this is
-#     a belt-and-braces for the residual kept-bf16 allocations.)
-#   - max_split_size_mb:128     — caps the splittable segment size at
-#     128 MB so leftover fragments from ~260 MB embedding allocs don't
-#     leave a pile of small unusable shards.
+# PYTORCH_CUDA_ALLOC_CONF=garbage_collection_threshold:0.6
 #   - garbage_collection_threshold:0.6 — triggers the allocator GC
 #     when 60% of reserved memory is cached, keeping the resident
 #     footprint closer to the live-set. On discrete GPUs you'd leave
 #     this at the 0.8 default; on Tegra the tighter threshold matters.
+#
+# NOTE: We deliberately do NOT set ``max_split_size_mb`` or
+# ``expandable_segments`` here. Both were tried and both actively
+# broke the PersonaPlex int4 preseed strategy that ``build_lm_model``
+# now relies on:
+#
+#   * ``max_split_size_mb:128`` prevented the caching allocator from
+#     splitting the 2×2.47 GB preseed blocks to serve the ~600 small
+#     Int4Linear packed allocations during ``swap_linears_to_int4``.
+#     Every small alloc then had to call ``cudaMalloc`` fresh, which
+#     tripped Tegra's NVML assert after ~3.75 GB of cumulative
+#     pressure. Removing the cap lets the allocator carve those
+#     small blocks out of the preseeded pool, so no new cudaMalloc
+#     is ever issued during the swap and the NVML path is never
+#     reached. First measured success of the int4 swap on CUDA
+#     happened the run this flag was removed.
+#
+#   * ``expandable_segments:True`` makes the caching allocator issue
+#     ~1 GB growth requests against a single reservation segment —
+#     Tegra's nvmap surface logs those as
+#     ``NvMapMemAllocInternalTagged: 1075072515 error 12`` and they
+#     also trip the NVML assert. The preseed approach in
+#     ``build_lm_model`` already keeps allocations contiguous inside
+#     2 × 2.47 GB blocks, which is a stronger guarantee than
+#     expandable segments and doesn't need the growth path.
+#
+# If you re-enable either of these flags, expect the int4 swap to
+# regress to pre-preseed behavior and fail during
+# ``swap_linears_to_int4``. See design/personaplex/15-orin-int4-debug.md.
 ENV CUBLAS_WORKSPACE_CONFIG=:16:8
-ENV PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True,max_split_size_mb:128,garbage_collection_threshold:0.6
+ENV PYTORCH_CUDA_ALLOC_CONF=garbage_collection_threshold:0.6
 
 # Step 5 — Build-time smoke check.
 #

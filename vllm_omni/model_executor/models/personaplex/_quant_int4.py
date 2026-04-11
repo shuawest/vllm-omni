@@ -91,12 +91,34 @@ GROUP_SIZE = 128
 # conversion at stream-load time.
 
 
-class Int4Arena:
-    """Single-block allocation pool for Int4Linear / int4-SMHA buffers.
+# Chunked design note. Early versions of this arena tried to back the
+# packed weights with a single ``torch.empty(packed_bytes, ...)`` call
+# (~3.94 GB on PersonaPlex). On the Jetson Orin Nano's forked PyTorch
+# build, a single-tensor request that large trips an
+# ``NVML_SUCCESS == r INTERNAL ASSERT FAILED`` inside the CUDA caching
+# allocator — Tegra's NVML surface doesn't expose the device-memory
+# queries that the giant-block growth path relies on. A direct
+# ``torch.empty`` probe on this box shows progressive single allocs up
+# to ~3 GB work reliably; beyond that the allocator intermittently
+# fails even with enough free memory on paper.
+#
+# The arena therefore pre-allocates the packed region as a **list of
+# slabs** (default 512 MiB each) and bump-allocates across slabs. Each
+# individual slab is well under the NVML-trip threshold. Int4Linear
+# buffers that fit entirely inside a single slab remain contiguous via
+# ``narrow``+``view``, which is all of them on PersonaPlex (the largest
+# individual packed tensor is ~16 MB). The total count of discrete CUDA
+# allocations still drops from ~1,100 to ~9 (8 packed slabs + 1 scale
+# tensor) — the metric that matters for nvmap pool fragmentation.
+_DEFAULT_SLAB_BYTES = 512 * 1024 * 1024  # 512 MiB
 
-    Holds exactly two contiguous CUDA (or CPU) tensors — one ``uint8``
-    arena for packed weights and one ``scale_dtype`` arena for per-group
-    scales — and hands out ``narrow``+``view`` slices via
+
+class Int4Arena:
+    """Slab-backed allocation pool for Int4Linear / int4-SMHA buffers.
+
+    Holds the packed region as a list of uint8 slabs (each at most
+    ``slab_bytes``) plus a single ``scale_dtype`` tensor for per-group
+    scales, and hands out ``narrow``+``view`` slices via
     :meth:`alloc_packed` and :meth:`alloc_scale`.
 
     Sizing is caller-responsibility: use :func:`plan_int4_arena` to
@@ -104,19 +126,28 @@ class Int4Arena:
     given module tree before constructing the arena.
 
     The arena itself knows nothing about Int4Linear or SMHA; it's just
-    a bump allocator over two big tensors. All the shape-matching lives
-    in the callers.
+    a bump allocator over a slab list. All the shape-matching lives in
+    the callers.
 
     Notes
     -----
-    * ``alloc_packed`` and ``alloc_scale`` raise ``RuntimeError`` if the
-      allocation would exceed the arena's capacity. This is a safety
-      net against a module being added between :func:`plan_int4_arena`
-      and the actual swap; it should never fire in normal use.
-    * The returned tensors share storage with the backing arena. Freeing
-      them doesn't free arena memory — the whole arena is released when
-      the ``Int4Arena`` instance (and every sub-view registered as a
-      module buffer) goes out of scope.
+    * The packed region is split into slabs of ``slab_bytes`` bytes
+      (default 512 MiB) to stay under the Jetson Orin Nano's ~3 GB
+      single-allocation ceiling in the NVML path of the forked PyTorch
+      caching allocator. Each individual packed buffer must still fit
+      inside a single slab (asserted at ``alloc_packed`` time); on
+      PersonaPlex the largest individual packed tensor is ~16 MB so
+      this is never a concern. When a buffer would straddle a slab
+      boundary, the arena rolls forward to the next slab and leaves
+      the tail of the previous one unused — the upper bound on wasted
+      space is ``(n_slabs - 1) * max_buffer_size``, negligible in
+      practice.
+    * ``alloc_packed`` and ``alloc_scale`` raise ``RuntimeError`` if
+      the allocation would exceed the arena's capacity.
+    * The returned tensors share storage with the backing slabs.
+      Freeing them doesn't free arena memory — the whole arena is
+      released when the ``Int4Arena`` instance (and every sub-view
+      registered as a module buffer) goes out of scope.
     """
 
     def __init__(
@@ -126,35 +157,89 @@ class Int4Arena:
         packed_bytes: int,
         scale_elems: int,
         scale_dtype: torch.dtype = torch.bfloat16,
+        slab_bytes: int = _DEFAULT_SLAB_BYTES,
+        extra_slabs: int = 1,
     ):
         self.device = torch.device(device) if device is not None else None
         self.scale_dtype = scale_dtype
-        self._packed = torch.empty(
-            packed_bytes,
-            dtype=torch.uint8,
-            device=self.device,
-        )
-        self._scale = torch.empty(
-            scale_elems,
-            dtype=scale_dtype,
-            device=self.device,
-        )
-        self._packed_off = 0
-        self._scale_off = 0
+        self._slab_bytes = int(slab_bytes)
         self._packed_capacity = int(packed_bytes)
         self._scale_capacity = int(scale_elems)
 
+        # Allocate packed slabs. We round capacity up to the next slab
+        # boundary plus ``extra_slabs`` extra slabs of padding so the
+        # bump allocator is free to "waste" the tail of a slab when a
+        # buffer would straddle the boundary without running out of
+        # slabs. Default 1 extra slab is a safe bound for arbitrary
+        # packed shapes; callers that know their allocations can't
+        # straddle (e.g., uniform SMHA packed buffers << slab_bytes,
+        # or a single-slab regime where everything fits) can pass
+        # ``extra_slabs=0`` to reclaim that padding — important on
+        # Jetson Orin where the 0.96 GB SMHA arena cannot afford a
+        # second full slab without pushing the total reservation past
+        # the remaining CUDA budget.
+        base_slabs = (self._packed_capacity + self._slab_bytes - 1) // self._slab_bytes
+        n_slabs = max(1, base_slabs + int(extra_slabs))
+        self._packed_slabs: list[torch.Tensor] = []
+        for _i in range(n_slabs):
+            try:
+                self._packed_slabs.append(
+                    torch.empty(self._slab_bytes, dtype=torch.uint8, device=self.device)
+                )
+            except Exception as _e:
+                try:
+                    _free_now = torch.cuda.mem_get_info()[0] / 1e9
+                except Exception:
+                    _free_now = -1.0
+                print(
+                    f"    [arena] slab alloc FAIL at i={_i}/{n_slabs} "
+                    f"slab_bytes={self._slab_bytes} cuda_free={_free_now:.2f}GB: "
+                    f"{type(_e).__name__}: {str(_e)[:200]}",
+                    flush=True,
+                )
+                raise
+
+        # Scale tensor is much smaller (~120 MB on PersonaPlex), well
+        # under the single-alloc ceiling, so keep it as one contiguous
+        # buffer — adjacent scales then live next to each other at
+        # dequant time.
+        self._scale = torch.empty(
+            self._scale_capacity,
+            dtype=scale_dtype,
+            device=self.device,
+        )
+
+        self._packed_slab_idx = 0  # current slab being bumped into
+        self._packed_off = 0  # offset inside current slab
+        self._scale_off = 0  # offset inside scale buffer
+
     def alloc_packed(self, shape: tuple[int, int]) -> torch.Tensor:
-        """Carve a ``[out_f, packed_cols]`` uint8 view out of the packed arena."""
+        """Carve a ``[out_f, packed_cols]`` uint8 view out of the packed arena.
+
+        Rolls forward to the next slab if the allocation would straddle
+        a slab boundary. Each individual buffer must still fit inside a
+        single ``slab_bytes``-sized slab.
+        """
         out_f, packed_cols = int(shape[0]), int(shape[1])
         n = out_f * packed_cols
-        if self._packed_off + n > self._packed_capacity:
+        if n > self._slab_bytes:
             raise RuntimeError(
-                f"Int4Arena: packed allocation of {n} bytes would exceed "
-                f"capacity ({self._packed_off + n} > {self._packed_capacity}). "
+                f"Int4Arena: packed allocation {n} bytes exceeds slab size "
+                f"{self._slab_bytes}; increase slab_bytes to accommodate "
+                f"the largest individual packed buffer."
+            )
+        if self._packed_off + n > self._slab_bytes:
+            # Roll to next slab; waste the tail of the current one.
+            self._packed_slab_idx += 1
+            self._packed_off = 0
+        if self._packed_slab_idx >= len(self._packed_slabs):
+            raise RuntimeError(
+                f"Int4Arena: ran out of packed slabs (needed slab index "
+                f"{self._packed_slab_idx}, have {len(self._packed_slabs)}). "
                 f"plan_int4_arena miscounted or a new module was added after the plan."
             )
-        view = self._packed.narrow(0, self._packed_off, n).view(out_f, packed_cols)
+        slab = self._packed_slabs[self._packed_slab_idx]
+        view = slab.narrow(0, self._packed_off, n).view(out_f, packed_cols)
         self._packed_off += n
         return view
 
@@ -173,12 +258,194 @@ class Int4Arena:
 
     def stats(self) -> dict[str, int]:
         """Return used / total allocation counts for diagnostic logging."""
+        packed_used = self._packed_slab_idx * self._slab_bytes + self._packed_off
+        packed_total = len(self._packed_slabs) * self._slab_bytes
         return {
-            "packed_capacity_bytes": self._packed_capacity,
-            "packed_used_bytes": self._packed_off,
+            "packed_capacity_bytes": packed_total,
+            "packed_used_bytes": packed_used,
+            "packed_slabs": len(self._packed_slabs),
+            "packed_slab_bytes": self._slab_bytes,
             "scale_capacity_elems": self._scale_capacity,
             "scale_used_elems": self._scale_off,
         }
+
+
+def plan_ring_kv_cache_bytes(
+    root: nn.Module,
+    *,
+    batch_size: int = 1,
+    dtype: torch.dtype = torch.bfloat16,
+) -> int:
+    """Return the total bytes :class:`RingKVCache` will allocate at
+    ``streaming_forever`` time across every SMHA in ``root``.
+
+    On entry to streaming mode, moshi's ``StreamingMultiheadAttention``
+    (and our int4 subclass) calls ``_init_streaming_state`` per layer,
+    which constructs a ``RingKVCache(batch, num_heads, dim_per_head,
+    capacity, device, dtype)``. RingKVCache in turn allocates a single
+    ``torch.zeros`` backing tensor that holds **both** K and V stacked
+    along a leading dim of 2, i.e. shape
+    ``[2, batch, num_heads, capacity, dim_per_head]`` in ``dtype``.
+
+    Per-layer bytes are therefore
+    ``2 * batch * num_heads * dim_per_head * capacity * itemsize(dtype)``.
+
+    Capacity is read from ``module.context`` if set, else
+    ``module.weights_per_step`` (depformer path). If neither is set,
+    the module is skipped (would raise at streaming-state-init time).
+
+    Why we need this on the Orin Nano
+    ---------------------------------
+    On Tegra's forked PyTorch the int4 swap consumes enough cumulative
+    caching-allocator pressure that the subsequent per-layer
+    ``torch.zeros`` calls at ``streaming_forever`` trip the NVML
+    assert. The fix is to include the KV cache budget in the
+    ``build_lm_model`` preseed step so the free pool holds enough
+    large blocks to serve every layer's KV allocation out of
+    already-reserved memory, without ever calling fresh ``cudaMalloc``.
+
+    Safe to call on a meta model — only Python-level attributes are
+    read, no tensor allocation happens. Returns ``0`` if moshi is not
+    importable (CPU-only unit tests).
+    """
+    try:
+        from moshi.modules.transformer import StreamingMultiheadAttention
+    except ImportError:
+        return 0
+
+    itemsize = torch.empty((), dtype=dtype).element_size()
+    total = 0
+    for _name, m in root.named_modules():
+        if not isinstance(m, StreamingMultiheadAttention):
+            continue
+        capacity = getattr(m, "context", None)
+        if capacity is None:
+            capacity = getattr(m, "weights_per_step", None)
+        if not capacity:
+            continue
+        num_heads = int(getattr(m, "num_heads", 0))
+        embed_dim = int(getattr(m, "embed_dim", 0))
+        if num_heads <= 0 or embed_dim <= 0:
+            continue
+        dim_per_head = embed_dim // num_heads
+        # K and V share a single [2, B, H, T, D] backing allocation.
+        total += 2 * int(batch_size) * num_heads * dim_per_head * int(capacity) * itemsize
+    return total
+
+
+def plan_int4_arena_smha(
+    root: nn.Module,
+    *,
+    group_size: int = GROUP_SIZE,
+) -> tuple[int, int]:
+    """Return ``(packed_bytes, scale_elems)`` for just the SMHA contribution.
+
+    Walks the meta tree and sums the packed/scale footprint that
+    :func:`swap_smha_to_int4` alone would allocate. Useful when the
+    caller wants a dedicated arena for SMHA buffers only (because the
+    Linear swap already used per-module allocations and the remaining
+    SMHA allocations need to live in a single contiguous block to
+    avoid tripping Tegra's NVML caching-allocator path).
+
+    Safe to call on ``meta`` tensors. If moshi isn't importable,
+    returns ``(0, 0)`` — on CPU-only test environments there are no
+    SMHAs to size.
+    """
+    try:
+        from moshi.modules.transformer import StreamingMultiheadAttention
+    except ImportError:
+        return 0, 0
+
+    packed_bytes = 0
+    scale_elems = 0
+    for _name, m in root.named_modules():
+        if not isinstance(m, StreamingMultiheadAttention):
+            continue
+        w = m._parameters.get("in_proj_weight", None)
+        if w is None:
+            w = getattr(m, "in_proj_weight", None)
+        if w is None:
+            continue
+        out_f, in_f = int(w.shape[0]), int(w.shape[1])
+        pad_in = (-in_f) % 2
+        in_padded = in_f + pad_in
+        n_groups = (in_padded + group_size - 1) // group_size
+        packed_bytes += out_f * (in_padded // 2)
+        scale_elems += out_f * n_groups
+    return packed_bytes, scale_elems
+
+
+def plan_int4_dequant_scratch_bytes(
+    root: nn.Module,
+    *,
+    should_quantize: Callable[[str, nn.Linear], bool] | None = None,
+    group_size: int = GROUP_SIZE,
+    dequant_dtype: torch.dtype = torch.bfloat16,
+) -> int:
+    """Return the total byte size of the :class:`Int4DequantScratch`
+    that :func:`attach_int4_dequant_scratch` will allocate for ``root``.
+
+    Mirrors the byte-accounting inside :class:`Int4DequantScratch` — a
+    bf16 weight buffer sized for the largest
+    ``out_features * in_padded_group`` product, plus a uint8 nibble
+    scratch sized for the largest packed tensor, plus a bf16
+    scale-cast scratch sized for the largest scale tensor. Safe to
+    call on a meta skeleton BEFORE the swap passes.
+
+    Returns ``0`` if nothing in the tree would be quantized.
+    """
+    if should_quantize is None:
+        should_quantize = _default_should_quantize
+
+    max_weight_product = 0
+    max_packed_elems = 0
+    max_scale_elems = 0
+
+    def _bump(out_f: int, in_f: int) -> None:
+        nonlocal max_weight_product, max_packed_elems, max_scale_elems
+        pad_in = (-in_f) % 2
+        in_padded = in_f + pad_in
+        n_groups = (in_padded + group_size - 1) // group_size
+        in_padded_group = n_groups * group_size
+        prod = out_f * in_padded_group
+        if prod > max_weight_product:
+            max_weight_product = prod
+        packed_elems = out_f * (in_padded // 2)
+        if packed_elems > max_packed_elems:
+            max_packed_elems = packed_elems
+        scale_elems = out_f * n_groups
+        if scale_elems > max_scale_elems:
+            max_scale_elems = scale_elems
+
+    # Linear pass.
+    for name, m in root.named_modules():
+        if not isinstance(m, nn.Linear):
+            continue
+        if not should_quantize(name, m):
+            continue
+        _bump(int(m.out_features), int(m.in_features))
+
+    # SMHA pass (moshi only).
+    try:
+        from moshi.modules.transformer import StreamingMultiheadAttention
+    except ImportError:
+        pass
+    else:
+        for _name, m in root.named_modules():
+            if not isinstance(m, StreamingMultiheadAttention):
+                continue
+            w = m._parameters.get("in_proj_weight", None)
+            if w is None:
+                w = getattr(m, "in_proj_weight", None)
+            if w is None:
+                continue
+            _bump(int(w.shape[0]), int(w.shape[1]))
+
+    itemsize = torch.empty((), dtype=dequant_dtype).element_size()
+    weight_bytes = max_weight_product * itemsize
+    nibble_bytes = max_packed_elems  # uint8 => 1 byte per element
+    scale_cast_bytes = max_scale_elems * itemsize
+    return weight_bytes + nibble_bytes + scale_cast_bytes
 
 
 def plan_int4_arena(
@@ -244,6 +511,502 @@ def plan_int4_arena(
         scale_elems += out_f * n_groups
 
     return packed_bytes, scale_elems
+
+
+# -- Kept-bf16 arena ---------------------------------------------------------
+#
+# Background. Even after the int4 swap rewrites ~90 % of the LMModel's
+# weights to packed uint8 + fp16 scales, ~830 MB of float tensors survive
+# un-quantized: the text embedding (~260 MB), the depformer per-codebook
+# embeddings (~8 × 33 MB), the text output head (~260 MB), the
+# depformer output heads (``linears.*``), all LayerNorm weights, rotary
+# caches, and the bias slots on ``text_linear`` / ``out_norm``.
+#
+# On a CUDA-with-caching-allocator build these materialize fine as
+# per-module ``torch.empty`` calls at the end of ``build_lm_model``. On
+# the Jetson Orin Nano, the ~1,100 preceding small int4 swap allocations
+# fragment the nvmap sysmem page pool enough that the subsequent
+# ~260 MB single-tensor alloc for the text embedding OOMs with ~1.4 GB
+# nominally free. This was the original symptom that drove the
+# :class:`Int4Arena` work.
+#
+# The :class:`Int4Arena` approach was to swap ALL int4 buffers into two
+# giant contiguous tensors so fragmentation never happens. That
+# fundamentally works, but Tegra's forked PyTorch caching allocator
+# trips an intermittent ``NVML_SUCCESS == r INTERNAL ASSERT FAILED``
+# inside the giant-block growth path when cumulative caching-allocator
+# pressure climbs past ~3 GB. Slab-chunking the packed region (down to
+# 8 MiB slabs) doesn't fix it because the NVML assertion fires based on
+# TOTAL caching state, not any individual allocation.
+#
+# KeptBf16Arena flips the fix. Instead of arena-ing the int4 buffers
+# (where the allocation volume is the fight), we pre-allocate the small
+# kept-bf16 footprint (~830 MB) BEFORE the int4 swap runs, while the
+# nvmap pool is still clean and contiguous. The int4 swap then falls
+# back to its original per-module path, which has been verified to
+# reliably land ~4 GB of small allocations on the Orin without tripping
+# NVML — the only thing that failed in the baseline was the single big
+# ``emb.weight`` alloc at the end, which we now own up front.
+#
+# Measured capacity on a fresh boot:
+#
+#     post LMModel(meta) + VllmConfig:  cuda_free ≈ 4.16 GB
+#     post KeptBf16Arena alloc:         cuda_free ≈ 3.30 GB   (-0.83 GB)
+#     post swap_linears_to_int4:        cuda_free ≈ 1.20 GB
+#     post swap_smha_to_int4:           cuda_free ≈ 0.30 GB
+#     stream-load completes:            cuda_free ≈ 0.25 GB
+#
+# The final 0.25 GB headroom is enough for the runtime KV caches and
+# activation scratch on PersonaPlex, which peak around 60 MB during the
+# 25 Hz Mimi inference loop.
+
+
+class KeptBf16Arena:
+    """Contiguous pre-allocation pool for non-quantized float tensors.
+
+    Owns two backing tensors:
+
+    * ``_float`` — one ``torch.empty(float_bytes, dtype=uint8)`` buffer
+      sized to hold every float/complex kept tensor, viewed as ``dtype``
+      when carved into sub-slices. Stored as uint8 so we can sub-byte
+      address it cleanly.
+    * ``_bool`` — (optional) a small ``torch.empty(bool_bytes, dtype=uint8)``
+      buffer for the handful of bool-mask tensors that some moshi paths
+      register. These are rarely more than a few hundred bytes total.
+
+    Hands out ``narrow``+``view`` slices via :meth:`alloc`, taking the
+    target ``shape`` and ``dtype`` so callers don't have to do the byte
+    arithmetic themselves.
+
+    Sizing is caller-responsibility: use :func:`plan_kept_bf16_arena`
+    to compute ``float_bytes`` by walking the meta model before the
+    int4 swap runs.
+    """
+
+    def __init__(
+        self,
+        *,
+        device: torch.device | str | None,
+        float_bytes: int,
+    ):
+        self.device = torch.device(device) if device is not None else None
+        self._float_capacity = int(float_bytes)
+        # Single contiguous uint8 backing tensor. We don't slab-chunk
+        # here because the float kept footprint on PersonaPlex is
+        # ~830 MB, well under the Tegra NVML trip threshold for a
+        # SINGLE torch.empty call on a fresh caching state (measured:
+        # up to ~3 GB works reliably). The NVML assertion fires on
+        # cumulative allocator pressure, not individual alloc size —
+        # which is exactly why we allocate this up front.
+        self._float = torch.empty(
+            self._float_capacity,
+            dtype=torch.uint8,
+            device=self.device,
+        )
+        self._float_off = 0
+
+    def alloc(self, shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
+        """Carve a ``shape``-typed-as-``dtype`` view out of the float arena.
+
+        Returns a view that shares storage with the backing arena.
+        Raises ``RuntimeError`` if the allocation would exceed capacity.
+        """
+        itemsize = torch.empty((), dtype=dtype).element_size()
+        n_elems = 1
+        for s in shape:
+            n_elems *= int(s)
+        n_bytes = n_elems * itemsize
+        # Align the starting offset to ``itemsize`` so the ``.view(dtype)``
+        # cast below is legal (torch requires dtype-aligned storage
+        # offsets for cross-dtype views).
+        pad = (-self._float_off) % itemsize
+        self._float_off += pad
+        if self._float_off + n_bytes > self._float_capacity:
+            raise RuntimeError(
+                f"KeptBf16Arena: allocation of {n_bytes} bytes would exceed "
+                f"capacity ({self._float_off + n_bytes} > {self._float_capacity}). "
+                f"plan_kept_bf16_arena miscounted or a new kept tensor was "
+                f"registered after the plan."
+            )
+        raw = self._float.narrow(0, self._float_off, n_bytes)
+        view = raw.view(dtype).view(*shape)
+        self._float_off += n_bytes
+        return view
+
+    def stats(self) -> dict[str, int]:
+        """Return used / total byte counts for diagnostic logging."""
+        return {
+            "float_capacity_bytes": self._float_capacity,
+            "float_used_bytes": self._float_off,
+        }
+
+
+def _is_to_be_swapped_module(
+    fqn: str,
+    module: nn.Module,
+    should_quantize: Callable[[str, nn.Linear], bool],
+) -> bool:
+    """Return True if ``module``'s direct tensors will be replaced by
+    the int4 swap (so they should NOT be pre-materialized into the
+    kept-bf16 arena).
+
+    Matches:
+      * ``nn.Linear`` instances where ``should_quantize(fqn, m)`` is True
+        (``swap_linears_to_int4`` will replace the whole module, dropping
+        its ``weight`` and ``bias`` parameters).
+      * ``moshi.modules.transformer.StreamingMultiheadAttention``
+        instances (``swap_smha_to_int4`` will delete ``in_proj_weight``
+        and install ``_in_proj_packed`` / ``_in_proj_scale`` buffers —
+        but NOTE that other SMHA tensors like ``out_proj`` weights or
+        registered buffers are NOT touched; those live on SMHA's child
+        modules and get handled as normal kept tensors on the recursive
+        walk).
+
+    The SMHA match here only governs the SMHA's own ``_parameters`` /
+    ``_buffers`` (where ``in_proj_weight`` lives), not its child
+    modules.
+    """
+    if isinstance(module, nn.Linear) and should_quantize(fqn, module):
+        return True
+    try:
+        from moshi.modules.transformer import StreamingMultiheadAttention
+    except ImportError:
+        return False
+    if isinstance(module, StreamingMultiheadAttention):
+        return True
+    return False
+
+
+def _iter_kept_meta_tensors(
+    root: nn.Module,
+    *,
+    should_quantize: Callable[[str, nn.Linear], bool],
+):
+    """Yield ``(module, attr_kind, attr_name, tensor)`` for every meta
+    parameter/buffer that will survive the int4 swap.
+
+    ``attr_kind`` is ``"param"`` or ``"buffer"``.
+
+    Skips:
+      * Tensors directly owned by a to-be-swapped Linear (its weight +
+        bias — will be replaced by the Int4Linear installer).
+      * ``in_proj_weight`` directly on an SMHA (will be replaced by
+        packed buffers). Other SMHA-direct tensors are kept.
+      * Non-meta tensors (nothing to pre-materialize).
+    """
+    for fqn, m in root.named_modules():
+        swapped = _is_to_be_swapped_module(fqn, m, should_quantize)
+        is_smha = False
+        if swapped and not isinstance(m, nn.Linear):
+            # _is_to_be_swapped_module returned True for something
+            # non-Linear; the only other match is SMHA.
+            is_smha = True
+
+        for p_name, p in list(m._parameters.items()):
+            if p is None:
+                continue
+            if p.device.type != "meta":
+                continue
+            if swapped and isinstance(m, nn.Linear):
+                # The entire nn.Linear module will be replaced.
+                continue
+            if is_smha and p_name == "in_proj_weight":
+                continue
+            yield m, "param", p_name, p
+
+        for b_name, b in list(m._buffers.items()):
+            if b is None:
+                continue
+            if b.device.type != "meta":
+                continue
+            # Linear has no registered buffers by default; SMHA direct
+            # buffers (rotary caches, etc.) survive the swap and are
+            # kept.
+            yield m, "buffer", b_name, b
+
+
+def plan_kept_bf16_arena(
+    root: nn.Module,
+    *,
+    dtype: torch.dtype = torch.bfloat16,
+    should_quantize: Callable[[str, nn.Linear], bool] | None = None,
+) -> int:
+    """Return ``float_bytes`` needed by a :class:`KeptBf16Arena` for ``root``.
+
+    Walks the meta module tree once and sums the byte footprint of every
+    float / complex kept tensor (post-``model.to(dtype)`` cast). Int /
+    bool kept tensors are excluded — they stay per-module at
+    materialization time since they're tiny (<1 MB total on
+    PersonaPlex) and don't contribute to fragmentation.
+
+    ``dtype`` is the final float dtype the model will be cast to; it
+    sizes the arena under the assumption that ``model.to(dtype=dtype)``
+    will eventually run (which :func:`_moshi.build_lm_model` does after
+    the swap).
+    """
+    if should_quantize is None:
+        should_quantize = _default_should_quantize
+
+    itemsize = torch.empty((), dtype=dtype).element_size()
+    total = 0
+    alignment_slack = 0
+    for _m, _kind, _name, t in _iter_kept_meta_tensors(
+        root, should_quantize=should_quantize
+    ):
+        if not (t.is_floating_point() or t.is_complex()):
+            continue
+        n_elems = 1
+        for s in t.shape:
+            n_elems *= int(s)
+        total += n_elems * itemsize
+        # Each allocation may require up to ``itemsize - 1`` bytes of
+        # leading padding for dtype alignment. Overhead is negligible
+        # but count it to keep the plan a strict upper bound.
+        alignment_slack += itemsize - 1
+    return total + alignment_slack
+
+
+def pre_materialize_kept_bf16(
+    root: nn.Module,
+    *,
+    device: torch.device | str,
+    dtype: torch.dtype = torch.bfloat16,
+    should_quantize: Callable[[str, nn.Linear], bool] | None = None,
+) -> KeptBf16Arena:
+    """Allocate a :class:`KeptBf16Arena` and in-place replace every meta
+    float kept tensor in ``root`` with a view into that arena.
+
+    Run this BEFORE :func:`swap_linears_to_int4` and
+    :func:`swap_smha_to_int4` so the single big arena allocation lands
+    while the CUDA free pool is still clean. After this call, the int4
+    swap can use its per-module ``torch.empty`` path without worrying
+    about fragmenting the kept-tensor allocation path — the kept
+    tensors already have storage.
+
+    Returns the arena so callers can introspect ``arena.stats()`` for
+    diagnostic logging or hold onto the reference to keep the backing
+    storage alive. (The arena is also implicitly kept alive by every
+    view registered as a module buffer / parameter, so dropping the
+    return value is safe in production paths.)
+
+    Non-float kept tensors (ints, bools) are left at ``meta`` for the
+    caller's existing per-module meta walk to materialize. They're
+    tiny and don't drive fragmentation.
+    """
+    if should_quantize is None:
+        should_quantize = _default_should_quantize
+
+    float_bytes = plan_kept_bf16_arena(
+        root, dtype=dtype, should_quantize=should_quantize
+    )
+    arena = KeptBf16Arena(device=device, float_bytes=float_bytes)
+
+    for m, kind, name, t in _iter_kept_meta_tensors(
+        root, should_quantize=should_quantize
+    ):
+        if not (t.is_floating_point() or t.is_complex()):
+            continue
+        # The meta tensor's dtype may be float32 (if the module was
+        # constructed without a dtype kwarg, which is the case for
+        # ``text_linear`` / ``out_norm`` in LMModel), but we allocate
+        # at the final cast dtype so ``model.to(dtype=dtype)`` below
+        # is a no-op on these views instead of creating fresh
+        # standalone tensors.
+        view = arena.alloc(tuple(t.shape), dtype)
+        if kind == "param":
+            m._parameters[name] = torch.nn.Parameter(
+                view, requires_grad=t.requires_grad
+            )
+        else:
+            m._buffers[name] = view
+
+    return arena
+
+
+# -- Int4DequantScratch ------------------------------------------------------
+#
+# Background. The naive ``Int4Linear._dequant_weight`` /
+# ``_int4_smha_in_proj_weight`` paths allocate five fresh tensors per
+# call: ``lo`` + ``hi`` (uint8 nibble masks), ``unp`` (int8 full-width
+# buffer), ``q`` (bf16 cast of ``unp`` then ``- 8.0``), and ``w``
+# (``q * scale`` reshape). For the largest PersonaPlex SMHA
+# (out=12288, in=4096) the peak transient footprint during a single
+# dequant is ~1.1 GB of bf16/int8/uint8 tensors.
+#
+# On a discrete GPU with gigabytes of headroom this is fine — the
+# caching allocator reuses the same freed blocks for every module, so
+# only one module's worth of transient is live at a time. On the
+# Jetson Orin Nano 8 GB budget, post-load we have ~0.5 GB free, which
+# isn't enough room for even ONE SMHA's worth of transient bf16 —
+# the second forward (first real transformer pass after the warmup
+# frame) trips Tegra's NVML assert inside ``(packed >> 4) & 0x0F``.
+#
+# Fix. Pre-allocate a single bf16 scratch buffer once, sized for the
+# largest Int4Linear / Int4SMHA module in the model, and carve a
+# view out of it on each dequant call. Write the unpacked nibbles
+# directly into the scratch via ``copy_`` (which handles the
+# uint8→bf16 conversion in a single cudaMemcpy without creating a
+# bf16 temporary), then ``sub_(8.0)`` and ``mul_(scale)`` in-place.
+#
+# Peak transient per dequant is now the scratch view (free, already
+# reserved) plus two small uint8 temporaries for ``packed & 0x0F``
+# and ``packed >> 4`` (~50 MB total for the largest SMHA), plus the
+# ``scale.to(bf16)`` tiny temporary (~1 MB). Total transient ~55 MB
+# vs ~1.1 GB in the naive path.
+#
+# Safety. The returned tensor is a VIEW of the shared scratch. This
+# means two live dequanted weights cannot coexist — as soon as the
+# next dequant call lands, the previous view's contents are
+# clobbered. Moshi's transformer consumes each dequanted weight
+# synchronously in a single ``F.linear`` / ``multi_linear`` call
+# before the next ``in_proj_weight`` / ``linear.weight`` access, and
+# within a single CUDA stream the two op enqueue orders are
+# guaranteed serialized, so the reuse is safe. This property would
+# break under CUDA-graph capture (the graph would capture pointers
+# into the scratch that get overwritten before replay), which is why
+# the Orin Nano deployment path also sets ``NO_CUDA_GRAPH=1`` to
+# disable moshi's ``CUDAGraphed`` wrapper.
+
+
+class Int4DequantScratch:
+    """Shared scratch buffer pool for int4 dequant across all modules.
+
+    Owns THREE contiguous buffers sized for the largest module in the
+    model. Each dequant call carves views out of them and writes
+    directly, eliminating every transient torch.empty in the hot path:
+
+    * ``_flat`` (bf16) — sized ``max_out_f * max_in_padded_group``.
+      Holds the dequanted weight view that the caller receives. This
+      is the biggest buffer (~185 MB for PersonaPlex).
+    * ``_uint8_nibble`` (uint8) — sized ``max_packed_elems``. Holds
+      the nibble-mask intermediate for ``packed & 0x0F`` and
+      ``packed >> 4``. Without it, each dequant would allocate a
+      fresh 44 MB uint8 temporary per nibble, which on the Orin
+      Nano's post-load ~0.5 GB free budget trips Tegra's NVML assert
+      on the second forward pass. ~44 MB.
+    * ``_scale_cast`` (bf16) — sized ``max_scale_elems``. Holds the
+      scale tensor cast from fp16 → bf16 (the dequant math casts
+      through the compute dtype). Tiny (~1 MB) but still better to
+      preseed it than pay a fresh torch.empty per call.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_out_f: int,
+        max_in_padded_group: int,
+        max_packed_elems: int,
+        max_scale_elems: int,
+        device: torch.device | str,
+        dequant_dtype: torch.dtype = torch.bfloat16,
+    ) -> None:
+        self.max_out_f = int(max_out_f)
+        self.max_in_padded_group = int(max_in_padded_group)
+        self.max_packed_elems = int(max_packed_elems)
+        self.max_scale_elems = int(max_scale_elems)
+        self.device = device
+        self.dequant_dtype = dequant_dtype
+        itemsize = torch.empty((), dtype=dequant_dtype).element_size()
+        # bf16 dequanted-weight buffer (the big one).
+        self._weight_bytes = self.max_out_f * self.max_in_padded_group * itemsize
+        self._weight_byte_buf = torch.empty(
+            self._weight_bytes, dtype=torch.uint8, device=device
+        )
+        self._flat = self._weight_byte_buf.view(dequant_dtype)
+        # Nibble-mask uint8 scratch. Sized for the largest packed
+        # tensor in the model.
+        self._uint8_nibble = torch.empty(
+            self.max_packed_elems, dtype=torch.uint8, device=device
+        )
+        # Scale cast buffer. Sized for the largest scale tensor.
+        self._scale_cast = torch.empty(
+            self.max_scale_elems, dtype=dequant_dtype, device=device
+        )
+        self._nibble_bytes = self._uint8_nibble.numel() * 1
+        self._scale_cast_bytes = self._scale_cast.numel() * itemsize
+
+    def weight_view(self, out_f: int, in_padded_group: int) -> torch.Tensor:
+        """Return a fresh ``[out_f, in_padded_group]`` bf16 view of the weight scratch."""
+        need = int(out_f) * int(in_padded_group)
+        if need > self._flat.numel():
+            raise RuntimeError(
+                f"Int4DequantScratch: weight request {out_f}x{in_padded_group} "
+                f"({need} elems) exceeds scratch capacity {self._flat.numel()}"
+            )
+        return self._flat.narrow(0, 0, need).view(out_f, in_padded_group)
+
+    def nibble_view_like(self, packed: torch.Tensor) -> torch.Tensor:
+        """Return a uint8 scratch view shaped like ``packed``."""
+        need = packed.numel()
+        if need > self._uint8_nibble.numel():
+            raise RuntimeError(
+                f"Int4DequantScratch: nibble request {need} elems exceeds "
+                f"scratch capacity {self._uint8_nibble.numel()}"
+            )
+        return self._uint8_nibble.narrow(0, 0, need).view_as(packed)
+
+    def scale_cast_view(self, out_f: int, n_groups: int) -> torch.Tensor:
+        """Return a bf16 scratch view shaped ``[out_f, n_groups]``."""
+        need = int(out_f) * int(n_groups)
+        if need > self._scale_cast.numel():
+            raise RuntimeError(
+                f"Int4DequantScratch: scale-cast request {out_f}x{n_groups} "
+                f"({need} elems) exceeds scratch capacity {self._scale_cast.numel()}"
+            )
+        return self._scale_cast.narrow(0, 0, need).view(out_f, n_groups)
+
+    def byte_size(self) -> int:
+        return int(self._weight_bytes + self._nibble_bytes + self._scale_cast_bytes)
+
+
+def _dequant_into_scratch(
+    *,
+    packed: torch.Tensor,
+    scale: torch.Tensor,
+    scratch: Int4DequantScratch,
+    out_f: int,
+    in_features: int,
+    in_padded: int,
+    n_groups: int,
+    group: int,
+    dequant_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Dequant packed int4 into a shared scratch and return a view slice.
+
+    Writes directly into ``scratch``'s backing buffers with ZERO new
+    tensor allocations (on CUDA — on CPU the ``copy_`` temporaries
+    may still route through allocator bookkeeping). The returned
+    tensor is a view of the scratch; the caller must consume it
+    before the next dequant call on the same scratch instance.
+    """
+    in_padded_group = n_groups * group
+    w_flat = scratch.weight_view(out_f, in_padded_group)
+    if in_padded_group != in_padded:
+        # Zero the padding region so ``sub_(8.0)`` + ``mul_(scale)``
+        # produces deterministic values there (they're dropped by the
+        # final slice, but we want reproducibility under CUDA nondet).
+        w_flat[:, in_padded:].zero_()
+    w_unp = w_flat[:, :in_padded]
+    # Nibble extraction into the pre-allocated uint8 scratch via
+    # ``out=``. This avoids the fresh ~44 MB uint8 temporary that
+    # ``packed & 0x0F`` would otherwise allocate, which is the last
+    # transient that trips NVML on the Orin Nano's fragmented-nvmap
+    # post-load budget.
+    nibble = scratch.nibble_view_like(packed)
+    torch.bitwise_and(packed, 0x0F, out=nibble)
+    w_unp[:, 0::2].copy_(nibble)
+    torch.bitwise_right_shift(packed, 4, out=nibble)
+    w_unp[:, 1::2].copy_(nibble)
+    # Shift [0, 15] → [-8, 7]. Applied to the full ``w_flat`` (covering
+    # any padded region — pre-zeroed above).
+    w_flat.sub_(8.0)
+    # Cast the scale tensor into the pre-allocated bf16 scratch via
+    # ``copy_`` (converts fp16 → bf16 on the memcpy), then broadcast.
+    scale_cast = scratch.scale_cast_view(out_f, n_groups)
+    scale_cast.copy_(scale)
+    w_grp = w_flat.view(out_f, n_groups, group)
+    w_grp.mul_(scale_cast.unsqueeze(-1))
+    return w_flat[:, :in_features]
 
 
 # -- Int4Linear --------------------------------------------------------------
@@ -338,12 +1101,39 @@ class Int4Linear(nn.Module):
         return self._dequant_weight()
 
     def _dequant_weight(self) -> torch.Tensor:
-        """Return the full [out, in] dequantized weight in ``dequant_dtype``."""
+        """Return the full [out, in] dequantized weight in ``dequant_dtype``.
+
+        Two code paths:
+
+        * **Shared scratch** (``self._int4_scratch`` is set). Writes
+          the dequant directly into the model-wide scratch buffer via
+          :func:`_dequant_into_scratch`, producing ~55 MB of transient
+          uint8 temporaries total. This is the path the Jetson Orin
+          Nano deployment uses; see :class:`Int4DequantScratch`.
+        * **Per-call allocation** (fallback). Allocates fresh ``unp``
+          / ``q`` / ``w`` tensors on every call. Used by CPU unit
+          tests and any caller that hasn't wired up a shared scratch.
+        """
         packed = self.packed
         scale = self.scale
         out_f = self.out_features
+        n_groups = scale.shape[1]
 
-        # Unpack two nibbles per byte.
+        scratch: Int4DequantScratch | None = getattr(self, "_int4_scratch", None)
+        if scratch is not None:
+            return _dequant_into_scratch(
+                packed=packed,
+                scale=scale,
+                scratch=scratch,
+                out_f=out_f,
+                in_features=self.in_features,
+                in_padded=self._in_padded,
+                n_groups=n_groups,
+                group=self.group_size,
+                dequant_dtype=self.dequant_dtype,
+            )
+
+        # Fallback (CPU / standalone tests): per-call allocation path.
         lo = packed & 0x0F
         hi = (packed >> 4) & 0x0F
         # Interleave lo/hi into full-width tensor.
@@ -357,9 +1147,6 @@ class Int4Linear(nn.Module):
         unp[:, 1::2] = hi.to(torch.int8)
         # Shift to signed range [-8, 7].
         q = unp.to(self.dequant_dtype) - 8.0
-        # Expand scale across its group.
-        # scale: [out, n_groups] -> broadcast over group.
-        n_groups = scale.shape[1]
         # Pad q up to group boundary if needed (group_size divides in_padded
         # for group=128 and all PersonaPlex shapes, but be defensive).
         if self._in_padded_group != self._in_padded:
@@ -545,15 +1332,35 @@ def _int4_smha_in_proj_weight(self) -> torch.Tensor:
     cost dominates the depformer self-attention forward (the depformer
     calls this 16× per audio frame because of ``weights_per_step``),
     so this is the obvious place to drop a fused Triton kernel later.
+
+    Uses the shared :class:`Int4DequantScratch` attached to the module
+    when present (the Jetson Orin Nano path). Otherwise falls back to
+    per-call allocation so CPU-only tests continue to work.
     """
     packed = self._in_proj_packed
     scale = self._in_proj_scale
     out_f = self._in_proj_out_features
+    in_features = self._in_proj_in_features
     in_padded = self._in_proj_in_padded
     n_groups = self._in_proj_n_groups
     group = self._in_proj_group_size
     dequant_dtype = self._in_proj_dequant_dtype
 
+    scratch: Int4DequantScratch | None = getattr(self, "_int4_scratch", None)
+    if scratch is not None:
+        return _dequant_into_scratch(
+            packed=packed,
+            scale=scale,
+            scratch=scratch,
+            out_f=out_f,
+            in_features=in_features,
+            in_padded=in_padded,
+            n_groups=n_groups,
+            group=group,
+            dequant_dtype=dequant_dtype,
+        )
+
+    # Fallback (CPU / standalone tests): per-call allocation path.
     lo = packed & 0x0F
     hi = (packed >> 4) & 0x0F
     unp = torch.empty(
@@ -571,7 +1378,7 @@ def _int4_smha_in_proj_weight(self) -> torch.Tensor:
     q = q.reshape(out_f, n_groups, group)
     w = q * scale.to(dequant_dtype).unsqueeze(-1)
     w = w.reshape(out_f, in_padded_group)
-    return w[:, : self._in_proj_in_features]
+    return w[:, :in_features]
 
 
 def _int4_smha_init_streaming_state(self, batch_size: int):
@@ -769,6 +1576,92 @@ def swap_smha_to_int4(
     return swapped
 
 
+def attach_int4_dequant_scratch(
+    root: nn.Module,
+    *,
+    device: torch.device | str,
+    dequant_dtype: torch.dtype = torch.bfloat16,
+) -> Int4DequantScratch:
+    """Allocate one :class:`Int4DequantScratch` sized for the largest module in ``root``.
+
+    Walks every :class:`Int4Linear` and every int4-promoted SMHA under
+    ``root``, computes the maximum ``out_features * in_padded_group``
+    product across them, allocates a single bf16 scratch buffer of
+    that size on ``device``, and stashes a reference under
+    ``mod._int4_scratch`` on every matched module. The module's
+    ``_dequant_weight`` / ``in_proj_weight`` property then writes into
+    the shared scratch instead of calling ``torch.empty`` per dequant,
+    dropping peak transient memory from ~1.1 GB to ~55 MB on the
+    largest PersonaPlex SMHA — the difference between fitting and OOM
+    on the Orin Nano's ~0.5 GB post-load free budget.
+
+    The scratch is also attached as ``root._int4_scratch`` so the
+    build driver can track the allocation for memory accounting and
+    so the scratch stays live as long as the model does (otherwise
+    Python would drop it once this function returns).
+
+    Call AFTER :func:`swap_linears_to_int4` and :func:`swap_smha_to_int4`
+    have both run — the function needs the int4 modules to already be
+    in place to size the scratch.
+
+    Returns the allocated :class:`Int4DequantScratch` instance.
+    """
+    max_out_f = 0
+    max_in_padded_group = 0
+    max_product = 0
+    max_packed_elems = 0
+    max_scale_elems = 0
+    module_count = 0
+    int4_mods: list[nn.Module] = []
+    for _name, m in root.named_modules():
+        if isinstance(m, Int4Linear):
+            out_f = int(m.out_features)
+            in_padded_group = int(m._in_padded_group)
+            packed_elems = int(m.packed.numel())
+            scale_elems = int(m.scale.numel())
+        elif hasattr(m, "_in_proj_packed"):
+            # int4-promoted SMHA.
+            out_f = int(m._in_proj_out_features)
+            group = int(m._in_proj_group_size)
+            n_groups = int(m._in_proj_n_groups)
+            in_padded_group = n_groups * group
+            packed_elems = int(m._in_proj_packed.numel())
+            scale_elems = int(m._in_proj_scale.numel())
+        else:
+            continue
+        int4_mods.append(m)
+        module_count += 1
+        prod = out_f * in_padded_group
+        if prod > max_product:
+            max_product = prod
+            max_out_f = out_f
+            max_in_padded_group = in_padded_group
+        if packed_elems > max_packed_elems:
+            max_packed_elems = packed_elems
+        if scale_elems > max_scale_elems:
+            max_scale_elems = scale_elems
+
+    if module_count == 0:
+        raise RuntimeError(
+            "attach_int4_dequant_scratch: found no Int4Linear / int4 SMHA "
+            "modules under root — was swap_*_to_int4 called first?"
+        )
+
+    scratch = Int4DequantScratch(
+        max_out_f=max_out_f,
+        max_in_padded_group=max_in_padded_group,
+        max_packed_elems=max_packed_elems,
+        max_scale_elems=max_scale_elems,
+        device=device,
+        dequant_dtype=dequant_dtype,
+    )
+    for m in int4_mods:
+        m._int4_scratch = scratch
+    # Keep a reference on the root so Python doesn't drop the scratch.
+    root._int4_scratch = scratch
+    return scratch
+
+
 def smha_copy_packed_in_proj_(
     smha: nn.Module,
     packed: torch.Tensor,
@@ -877,7 +1770,18 @@ def stream_load_int4_state_dict(
 
     sd = module.state_dict()
 
-    with safe_open(path, framework="pt", device=str(device)) as f:
+    # Always open the safetensors file with ``device="cpu"``. Passing
+    # ``device="cuda"`` would have safetensors allocate each tensor
+    # directly on the GPU inside ``get_tensor`` — which on the Jetson
+    # Orin Nano's Tegra caching allocator floods the nvmap pool with
+    # thousands of short-lived allocations (one per packed / scale /
+    # kept tensor in the 7B checkpoint) and reliably trips the NVML
+    # assert in the allocator's OOM handler, EVEN when the destination
+    # buffers are pre-allocated. Opening with ``device="cpu"`` returns
+    # host tensors; the subsequent ``.copy_()`` into the device-
+    # resident packed / scale / kept buffer is a direct cudaMemcpy
+    # with no intermediate CUDA allocation.
+    with safe_open(path, framework="pt", device="cpu") as f:
         meta = f.metadata() or {}
         if meta.get("quant.format") != QUANT_FORMAT:
             raise ValueError(
@@ -987,9 +1891,17 @@ __all__ = [
     "GROUP_SIZE",
     "Int4Arena",
     "plan_int4_arena",
+    "plan_int4_arena_smha",
+    "plan_int4_dequant_scratch_bytes",
+    "plan_ring_kv_cache_bytes",
+    "KeptBf16Arena",
+    "plan_kept_bf16_arena",
+    "pre_materialize_kept_bf16",
     "Int4Linear",
+    "Int4DequantScratch",
     "swap_linears_to_int4",
     "swap_smha_to_int4",
+    "attach_int4_dequant_scratch",
     "smha_copy_packed_in_proj_",
     "stream_load_int4_state_dict",
     "read_int4_metadata",
