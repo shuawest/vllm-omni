@@ -213,10 +213,60 @@ def main() -> int:
 
     print()
     print("[5] output inspection")
+    saved_wav_paths: list[str] = []
     for i, out in enumerate(outputs):
         print(f"    [{i}] type={type(out).__name__}")
         ro = getattr(out, "request_output", None) or out
         print(f"        {_summarize_output(ro)}")
+
+        # Try to persist the decoded waveform so we can ``soxi`` / ``play``
+        # it out-of-band from the dgxe shell. vllm-omni's output_processor
+        # remaps stage-1 ``model_outputs`` → ``audio`` via
+        # ``engine_output_type: audio``; ``sr`` rides along as a scalar.
+        try:
+            o0 = (ro.outputs or [None])[0]
+            mm = getattr(o0, "multimodal_output", None) if o0 is not None else None
+            if isinstance(mm, dict):
+                import torch as _torch
+                audio = mm.get("audio")
+                sr = mm.get("sr")
+                # ``audio`` may be a single tensor (single-shot stage 1),
+                # a list of tensors (multi-step accumulation), or None.
+                wav_tensor = None
+                if isinstance(audio, _torch.Tensor):
+                    wav_tensor = audio
+                elif isinstance(audio, list) and audio:
+                    tensors = [t for t in audio if isinstance(t, _torch.Tensor)]
+                    if tensors:
+                        try:
+                            wav_tensor = _torch.cat(tensors, dim=-1)
+                        except Exception:
+                            wav_tensor = tensors[-1]
+                if wav_tensor is not None and wav_tensor.numel() > 0:
+                    sr_val = int(sr.item()) if isinstance(sr, _torch.Tensor) else int(sr or 24000)
+                    out_path = Path(f"/tmp/personaplex_sanity_req{i}.wav")
+                    # Raw float32 PCM dump — skip scipy/torchaudio to keep deps light.
+                    arr = wav_tensor.detach().to(dtype=_torch.float32, device="cpu").reshape(-1).numpy()
+                    # Normalize to int16 PCM WAV by hand.
+                    import struct
+                    import wave
+
+                    peak = float(max(abs(arr.max()), abs(arr.min()), 1e-9))
+                    scale = 32767.0 / peak if peak > 1.0 else 32767.0
+                    pcm = (arr * scale).clip(-32768, 32767).astype("int16")
+                    with wave.open(str(out_path), "wb") as wf:
+                        wf.setnchannels(1)
+                        wf.setsampwidth(2)
+                        wf.setframerate(sr_val)
+                        wf.writeframes(struct.pack(f"<{len(pcm)}h", *pcm.tolist()))
+                    dur_s = wav_tensor.shape[-1] / sr_val
+                    print(f"        saved {out_path}  samples={wav_tensor.shape[-1]}  "
+                          f"sr={sr_val}  dur={dur_s:.3f}s  peak={peak:.4f}")
+                    saved_wav_paths.append(str(out_path))
+                else:
+                    print("        [warn] no audio tensor in multimodal_output")
+        except Exception as _e:
+            print(f"        [warn] failed to save audio: {_e!r}")
 
     try:
         omni.close()
@@ -229,6 +279,10 @@ def main() -> int:
     print("=" * 70)
     print("OK — end-to-end generate() path green "
           f"({N_FRAMES_SMOKE} frames in {elapsed:.1f}s).")
+    if saved_wav_paths:
+        print("Saved waveform(s):")
+        for p in saved_wav_paths:
+            print(f"  {p}")
     print("=" * 70)
     return 0
 
