@@ -131,11 +131,50 @@ RUN ln -sf /usr/bin/python3 /usr/local/bin/python || true
 # can find them without an explicit --stage-configs flag during demos.
 ENV VLLM_OMNI_STAGE_CONFIGS=${COMMON_WORKDIR}/vllm-omni/vllm_omni/model_executor/stage_configs
 
-# Step 5 — Smoke import. If the image can't even import vllm_omni +
-# the personaplex package, the build should fail right here, not at
-# `docker run` time on the Orin. We import-only and then exit so the
-# build stays hermetic (no model download required).
-RUN python3 -c "import vllm_omni; import vllm_omni.model_executor.models.personaplex; print('vllm_omni + personaplex import ok')"
+# Step 5 — Build-time smoke check.
+#
+# We deliberately do NOT do ``python3 -c 'import vllm_omni'`` here.
+# That would pull ``vllm._C`` → ``libnvrm_gpu.so``, which is part of
+# the JetPack BSP kernel bindings and is only present when the
+# container is launched on a real Jetson host via the nvidia
+# container runtime. On a generic Linux arm64 builder (GitHub's
+# ``ubuntu-24.04-arm`` hosted runner) the lib doesn't exist, so
+# ``import vllm`` blows up at build time even though the runtime on
+# the Orin would be fine.
+#
+# Instead, assert that the vllm-omni + personaplex files actually
+# landed in site-packages. That's enough to catch "forgot to list a
+# module in pyproject.toml's ``packages``" bugs without depending on
+# the Tegra runtime.
+RUN python3 - <<'PY'
+import importlib.util
+import sys
+from pathlib import Path
+
+site = Path("/opt/venv/lib/python3.12/site-packages")
+required = [
+    site / "vllm_omni" / "__init__.py",
+    site / "vllm_omni" / "patch.py",
+    site / "vllm_omni" / "model_executor" / "models" / "personaplex" / "__init__.py",
+    site / "vllm_omni" / "model_executor" / "models" / "personaplex" / "personaplex_unified.py",
+    site / "vllm_omni" / "model_executor" / "models" / "personaplex" / "personaplex_mimi_decoder.py",
+    site / "vllm_omni" / "model_executor" / "models" / "personaplex" / "_quant_int4.py",
+    site / "vllm_omni" / "model_executor" / "models" / "personaplex" / "_moshi" / "__init__.py",
+    site / "vllm_omni" / "model_executor" / "stage_configs" / "personaplex.yaml",
+    site / "vllm_omni" / "model_executor" / "stage_configs" / "personaplex_cpu.yaml",
+    site / "vllm_omni" / "model_executor" / "stage_input_processors" / "personaplex.py",
+]
+missing = [str(p) for p in required if not p.exists()]
+if missing:
+    print("FAIL: missing files in site-packages:", file=sys.stderr)
+    for p in missing:
+        print(f"  - {p}", file=sys.stderr)
+    sys.exit(1)
+# Also confirm aenum made it in (its absence was the import blocker
+# in the previous build).
+assert importlib.util.find_spec("aenum") is not None, "aenum missing from site-packages"
+print("vllm_omni + personaplex + aenum present on disk")
+PY
 
 ENTRYPOINT []
 CMD ["bash"]
