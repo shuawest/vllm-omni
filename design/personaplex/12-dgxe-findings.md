@@ -587,6 +587,65 @@ streaming state independent (same pattern as NVIDIA `offline.py`'s
   infrastructure is validated; content quality will improve once we
   inject the NVIDIA voice prompt + system text prompt (deferred).
 
+### Reference parity (offline.py mirror, CPU bf16, seed=42)
+
+Ran `design/personaplex/scripts/sanity_personaplex_reference_parity.py`
+on dgxe against `nvidia/personaplex-7b-v1`, `--voice NATM1.pt`,
+`--duration-sec 2.0`, `--dtype bf16`, `CUDA_VISIBLE_DEVICES=""`. This
+is the first sanity that exercises the full prompt phase — system
+text wrapped in `<system> ... <system>` tags, voice prompt embeddings
+via `lm_gen.load_voice_prompt_embeddings`, then
+`lm_gen.step_system_prompts(mimi_enc)` — exactly like NVIDIA's
+`offline.py`.
+
+* **`step_system_prompts` on CPU: 401.5 s** (6.7 min). This is the
+  dominant cost of a cold start and runs once per conversation. The
+  voice prompt internal audio silence + text prompt + audio silence
+  phases all completed ("Done loading audio silence / text prompt /
+  audio silence").
+* **Streaming phase: 25 user frames → 25 emitted frames**, no warmup
+  swallowed because the prompt phase already primed the LMGen state.
+  **4529 ms/frame** on CPU bf16 (slower than the no-prompt
+  bidirectional loop because the delayed-codebook cache is more full
+  after prompt injection).
+* **Output text** (decoded from the text column via SentencePiece):
+
+  ```
+  PAD PAD PAD EPAD " Hey" "," " let" EPAD " me" EPAD " know" " if"
+  EPAD " you" " have" EPAD " any" EPAD " questions" "." PAD PAD PAD
+  PAD PAD
+  ```
+
+  Concatenated: **"Hey, let me know if you have any questions."** —
+  this is the first time we've produced an intelligible, grammatical
+  response from PersonaPlex, consistent with the teacher-persona
+  system prompt we fed in. Previous sanities without voice/system
+  prompts all produced low-energy babble.
+* **Output audio**: 48 000 samples @ 24 kHz (2.0 s) mono PCM16, peak
+  **0.3569**, RMS **0.0398**. Compared to the no-prompt bidirectional
+  run (peak 0.28, RMS 0.039), the peak is visibly higher — consistent
+  with actual speech energy. Written to `/tmp/personaplex_ref_out.wav`.
+* **Token JSON** dumped to `/tmp/personaplex_ref_out.json` with
+  `text_tokens`, `text_pieces`, and all sampling parameters, suitable
+  for diffing against a NVIDIA `offline.py` reference run at the same
+  seed.
+* **Two implementation gotchas found and fixed:**
+  1. `.pt` voice prompts go through `load_voice_prompt_embeddings`,
+     not `load_voice_prompt` (which expects WAV). NVIDIA's
+     `offline.py` has this branch; we have to mirror it.
+  2. NVIDIA's `load_voice_prompt_embeddings` calls `torch.load`
+     without `map_location`, so CUDA-serialized `.pt` files fail to
+     load on a CPU-only run. Monkey-patched `torch.load` in the
+     sanity script for the duration of that one call to force CPU
+     mapping. Upstream fix would be a one-line `map_location=...`
+     in `moshi/models/lm.py:load_voice_prompt_embeddings`.
+
+This validates end-to-end that our `_moshi` shim exposes everything
+needed to reach speech-quality output. The only remaining gap
+between our thin-shim path and NVIDIA's `offline.py` is
+**preprocess → runtime_additional_information wiring in a live
+vllm-omni engine**, not any missing model internals.
+
 ## vllm-omni dev venv bring-up on dgxe
 
 **Good news:** no source build required. PyPI ships a prebuilt
@@ -689,29 +748,35 @@ the decision to stand up the dev venv now rather than later.
    `sanity_personaplex_bidirectional.py`, exercising the Mimi encoder
    path alongside LMGen + Mimi decoder (commit `c1752436`).
 8. ✅ **Done.** vllm-omni dev venv stood up on dgxe from prebuilt
-   aarch64 wheels (no source build needed), 11/11 skeleton pytest green
-   against real vllm 0.19.0 (commit `8d0e774e`).
-9. **Next.** GPU model-load validation — wait for the external
-   `VLLM::EngineCore` process on dgxe to release GPU memory, then load
-   the full 8.37 B bf16 LMModel on the GB10 and re-run the LMGen sanity
-   script with `--device cuda` to get a real per-frame latency number.
-10. Wire `stage_input_processors/personaplex.py` to populate
-    `runtime_additional_information[0]["user_audio_codes_frame"]` per
-    step, so live vllm-omni runs feed real user audio through the
-    unified forward path instead of always defaulting to
-    `get_silence_user_codes`. `_moshi.iter_user_audio_codes` is now the
-    helper that the preprocess hook should call.
-11. Write `design/personaplex/scripts/sanity_personaplex_nvidia.py` —
-    reference script that loads the checkpoint via NVIDIA's `offline.py`
-    and dumps a reference WAV + text token stream for a fixed seed,
-    used as the parity target for step 12.
-12. Parity-test our stage 0 + stage 1 against that reference for the
-    same seed, diffing the intermediate codec-code stream at the
-    stage 0 → stage 1 boundary.
-13. Bring up a proper tiny-config end-to-end pytest that actually
-    instantiates an `Engine` from `PersonaPlexConfig` and drives one
-    step through the full vllm-omni pipeline (not just the skeleton
-    unit tests).
+   aarch64 wheels (no source build needed), 17/17 skeleton pytest
+   green against real vllm 0.19.0 (commits `8d0e774e`, `9bb67be8`).
+9. ✅ **Done.** Preprocess hook with three code paths (pre-encoded
+   passthrough / raw waveform via lazy Mimi encoder / silence
+   fallback), 6 new unit tests covering the matrix (commits
+   `c9123e5d`, `9bb67be8`). `_moshi.iter_user_audio_codes` is now the
+   helper the hook calls for Case 2.
+10. ✅ **Done.** NVIDIA `offline.py` reference parity sanity script —
+    full prompt phase (voice prompt embeddings + system text prompt +
+    `step_system_prompts`) exercised end-to-end, first intelligible
+    speech output ("Hey, let me know if you have any questions.")
+    (commits `8273bb12`, `c9f937dc`, `1f5b7c74`).
+11. **Next.** GPU model-load validation — wait for the external
+    `VLLM::EngineCore` process on dgxe to release GPU memory, then
+    load the full 8.37 B bf16 LMModel on the GB10 and re-run the
+    reference-parity sanity with `--device cuda`. Expected speedup
+    over CPU: ~50–100× on `step_system_prompts` (currently 6.7 min),
+    ~20× on per-frame latency (4.5 s → ~200 ms), crossing the 80 ms
+    real-time bar only with further kernel tuning.
+12. Live vllm-omni engine boot — instantiate a real `Engine` from
+    `PersonaPlexConfig` (not just a `SimpleNamespace` stub), call
+    `stage_input_processors/personaplex.py` with a real request, and
+    drive exactly one forward step through the unified pipeline. This
+    is the last piece that distinguishes our sanity scripts from a
+    production serving path.
+13. Parity-test our stage 0 + stage 1 against NVIDIA's `offline.py`
+    output for the same seed, diffing the intermediate codec-code
+    stream at the stage 0 → stage 1 boundary. Now that both sides
+    produce deterministic output from seed=42, this is a file diff.
 14. **Phase 2.** Freeze the upstream commit hash in `_moshi/NOTICE.txt`,
     vendor the file closure listed there, apply the four classes of
     modifications, and flip `_moshi/__init__.py` to import from the
