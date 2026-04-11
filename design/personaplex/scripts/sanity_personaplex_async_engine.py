@@ -67,16 +67,30 @@ def main() -> int:
     print(f"model_path  : {model_path}")
     print(f"stage yaml  : {stage_configs}")
 
-    # We import late so the sanity script import is cheap when only
-    # inspecting the file. Boot is expected to be heavy.
+    # Force PersonaPlexConfig registration with transformers.AutoConfig
+    # BEFORE vLLM's ModelConfig construction path runs. The package
+    # ``__init__`` performs the registration as an import side effect; we
+    # import it explicitly here so that orchestrator thread bring-up sees
+    # ``model_type="personaplex"`` as a known architecture.
     t0 = time.time()
     try:
+        import vllm_omni.model_executor.models.personaplex  # noqa: F401
         from vllm_omni.entrypoints.omni import Omni
-        print(f"[1] Omni class imported in {time.time() - t0:.2f}s")
+        print(f"[1] Omni + PersonaPlex package imported in "
+              f"{time.time() - t0:.2f}s")
     except Exception as e:
-        print(f"[1] FAILED to import Omni: {e!r}")
+        print(f"[1] FAILED to import Omni or PersonaPlex: {e!r}")
         traceback.print_exc()
         return 1
+
+    # Sanity check: the model_type should now resolve via AutoConfig.
+    try:
+        from transformers import AutoConfig
+        hf_cfg = AutoConfig.from_pretrained(model_path, trust_remote_code=False)
+        print(f"    AutoConfig.from_pretrained → "
+              f"{type(hf_cfg).__name__}(model_type={hf_cfg.model_type!r})")
+    except Exception as e:
+        print(f"    [warn] AutoConfig.from_pretrained still fails: {e!r}")
 
     t0 = time.time()
     try:
