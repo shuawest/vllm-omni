@@ -16,7 +16,29 @@ except ImportError:
 
 
 import torch
-from vllm.inputs import EmbedsPrompt, TextPrompt, TokensInput, TokensPrompt
+from vllm.inputs import TextPrompt, TokensPrompt
+
+# ``EmbedsPrompt`` and ``TokensInput`` are re-exported from ``vllm.inputs``
+# top-level on newer vLLMs but not on the vLLM 0.9.2 pinned by dustynv's
+# Jetson JetPack r36.4 base image we use for the Orin container. On that
+# vLLM, the classes live in the ``vllm.inputs.data`` submodule, and
+# ``TokensInput`` is spelled ``TokenInputs`` ("Token" singular, "Inputs"
+# plural). Fall back to the submodule + rename so vllm-omni stays
+# importable on both — newer trunk-vLLM wheels, and the aarch64 Jetson
+# container. Neither class's public surface has changed in a way that
+# affects how ``OmniEmbedsPrompt`` / ``OmniTokenInputs`` extend them.
+try:
+    from vllm.inputs import EmbedsPrompt
+except ImportError:
+    from vllm.inputs.data import EmbedsPrompt
+
+try:
+    from vllm.inputs import TokensInput
+except ImportError:  # pragma: no cover -- vLLM 0.9.2 path, Jetson Orin only
+    try:
+        from vllm.inputs.data import TokensInput
+    except ImportError:
+        from vllm.inputs.data import TokenInputs as TokensInput
 
 
 class OmniTextPrompt(TextPrompt):

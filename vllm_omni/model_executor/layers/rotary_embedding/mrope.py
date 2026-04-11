@@ -16,7 +16,16 @@ import itertools
 import torch
 from transformers import PretrainedConfig
 from vllm.logger import init_logger
-from vllm.model_executor.layers.rotary_embedding.mrope import MRotaryEmbedding
+
+# ``MRotaryEmbedding`` lives in ``vllm.model_executor.layers.rotary_embedding.mrope``
+# on newer vLLMs but in the older vLLM 0.9.2 shipped by dustynv's JetPack r36.4
+# base image (which the Orin container is built on) ``rotary_embedding`` is a
+# single .py module with ``MRotaryEmbedding`` defined at the top level, not a
+# package with an ``mrope`` submodule. Fall back accordingly.
+try:
+    from vllm.model_executor.layers.rotary_embedding.mrope import MRotaryEmbedding
+except ModuleNotFoundError:  # pragma: no cover -- vLLM 0.9.2 path, Jetson Orin only
+    from vllm.model_executor.layers.rotary_embedding import MRotaryEmbedding
 
 logger = init_logger(__name__)
 

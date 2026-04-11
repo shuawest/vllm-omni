@@ -3,12 +3,73 @@ from typing import Any
 
 from pydantic import ConfigDict, TypeAdapter
 from vllm.config import ModelConfig
-from vllm.config.utils import config
+
+# ``config`` moved from ``vllm.config`` (single .py module) to
+# ``vllm.config.utils`` (submodule of the new package) somewhere between
+# vLLM 0.9.x and trunk. Its signature also changed: trunk exposes
+# ``config(config=ConfigDict(...))`` as a decorator factory, while 0.9.2
+# exposes ``config(cls)`` as a plain class decorator with no kwargs.
+#
+# On 0.9.2 we therefore wrap the raw ``config`` so
+# ``@config(config=...)`` still type-checks but becomes a no-op kwarg
+# capture; the wrapper then returns the bare class decorator. This
+# keeps the single decorator call site below working on both versions.
+try:
+    from vllm.config.utils import config as _vllm_config_decorator
+
+    def config(*args, **kwargs):
+        return _vllm_config_decorator(*args, **kwargs)
+except ModuleNotFoundError:  # pragma: no cover -- vLLM 0.9.2 path, Jetson Orin only
+    # On 0.9.2, ``vllm.config.config`` is a dataclass-style validator
+    # that enforces a docstring on every field. ``OmniModelConfig``
+    # uses pydantic field annotations and isn't a dataclass in the
+    # shape that the 0.9.2 decorator expects, so applying it raises
+    # ``ValueError: Field '...' must have a docstring``. The decorator
+    # is purely validative — skipping it leaves runtime behavior
+    # identical — so on 0.9.2 we swap in a no-op decorator that just
+    # returns the class unchanged. Trunk vLLM keeps the real decorator
+    # via the ``vllm.config.utils`` import above.
+    def config(*_args, **_kwargs):  # type: ignore[no-redef]
+        def _noop_decorator(cls):
+            return cls
+
+        return _noop_decorator
 from vllm.logger import init_logger
 from vllm.transformers_utils.config import get_hf_text_config
-from vllm.transformers_utils.model_arch_config_convertor import (
-    ModelArchConfigConvertorBase,
-)
+
+# ``ModelArchConfigConvertorBase`` was added post-0.9.2 as the canonical
+# hook point for resolving per-stage hf_quant_config for multi-modal
+# models. vLLM 0.9.2 (the aarch64 Jetson dustynv base image) has no
+# such class. On that path we fall back to a minimal stub that exposes
+# just the methods ``OmniModelArchConfigConvertor`` overrides plus
+# ``get_quantization_config``, so the code below keeps its ``super()``
+# semantics. The PersonaPlex int4 path doesn't exercise this stub
+# (int4 is materialized via ``_quant_int4.py`` inside
+# ``build_lm_model``, not through vLLM's model loader), so a no-op
+# return is safe; dgxe / trunk-vLLM paths keep using the real base
+# class.
+try:
+    from vllm.transformers_utils.model_arch_config_convertor import (
+        ModelArchConfigConvertorBase,
+    )
+except ModuleNotFoundError:  # pragma: no cover -- vLLM 0.9.2 path, Jetson Orin only
+
+    class ModelArchConfigConvertorBase:  # type: ignore[no-redef]
+        """0.9.2 compat stub for ``ModelArchConfigConvertorBase``."""
+
+        def __init__(self, hf_config, hf_text_config):
+            self.hf_config = hf_config
+            self.hf_text_config = hf_text_config
+
+        def get_quantization_config(self):
+            # Return ``None`` so vLLM's default path takes over. PersonaPlex
+            # doesn't need a quant config from this hook on Jetson Orin
+            # because ``build_lm_model`` handles int4 materialization
+            # directly.
+            return None
+
+        def _normalize_quantization_config(self, cfg):
+            return getattr(cfg, "quantization_config", None)
 
 import vllm_omni.model_executor.models as me_models
 
