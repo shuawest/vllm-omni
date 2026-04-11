@@ -146,8 +146,6 @@ jobs:
           IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
           IMAGE_LATEST: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
         run: |
-          # shellcheck disable=SC2129 — grouped redirect would require
-          # escaping the heredoc-style interpolation of IMAGE_TAGS below.
           {
             echo "## Pushed Orin image"
             echo ""
