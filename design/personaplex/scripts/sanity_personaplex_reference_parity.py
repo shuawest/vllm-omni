@@ -312,9 +312,14 @@ def main() -> int:
     print(f"    encoded to {len(text_prompt_tokens)} tokens "
           f"(first8={text_prompt_tokens[:8]})")
 
-    # 2. Voice prompt
-    lm_gen.load_voice_prompt(str(voice_path))
-    print(f"[8] voice prompt loaded: {voice_path.name}")
+    # 2. Voice prompt. ``.pt`` files contain pre-encoded embeddings;
+    # anything else is treated as an audio file. Matches offline.py.
+    if str(voice_path).endswith(".pt"):
+        lm_gen.load_voice_prompt_embeddings(str(voice_path))
+        print(f"[8] voice prompt embeddings loaded: {voice_path.name}")
+    else:
+        lm_gen.load_voice_prompt(str(voice_path))
+        print(f"[8] voice prompt audio loaded: {voice_path.name}")
 
     # 3. Reset everything, then drive the prompt phase
     mimi_enc.reset_streaming()
