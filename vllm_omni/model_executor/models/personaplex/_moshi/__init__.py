@@ -326,7 +326,10 @@ def build_lm_model(
     # Late import to keep CPU-only unit tests importable even if torch.nn
     # machinery isn't fully available.
     from .._quant_int4 import (
+        GROUP_SIZE as _INT4_GROUP_SIZE,
+        Int4Arena,
         is_int4_checkpoint,
+        plan_int4_arena,
         stream_load_int4_state_dict,
         swap_linears_to_int4,
         swap_smha_to_int4,
@@ -341,13 +344,41 @@ def build_lm_model(
         lm_kwargs["dep_q"] = 16
         model = LMModel(device="meta", dtype=dtype, **lm_kwargs)
 
-        # Swap matching Linear → Int4Linear (packed buffers allocated on
-        # ``device`` directly). Pass ``dtype`` so Int4Linear.bias and the
-        # dequant output match the rest of the model.
+        # Plan the int4 arena up front. ``plan_int4_arena`` walks the
+        # meta skeleton and sums the packed/scale footprint that the two
+        # swap passes below would allocate. We then construct a single
+        # :class:`Int4Arena` holding two contiguous device tensors and
+        # thread it through both swaps so every Int4Linear / int4-SMHA
+        # buffer becomes a ``narrow``+``view`` into the shared arena.
+        #
+        # Why it matters on Jetson Orin: the default per-module path
+        # issues ~1,100 ``torch.empty`` calls, which fragments the
+        # nvmap sysmem page pool enough that the subsequent kept-bf16
+        # materialization trips ENOMEM ~260 MB short of its own budget.
+        # See :class:`Int4Arena`'s docstring for the measured numbers.
+        #
+        # ``scale_dtype=dtype`` keeps the scale arena in bf16 so the
+        # later ``model.to(dtype=dtype)`` cast is a no-op on the scale
+        # views and doesn't tear down the arena.
+        _packed_bytes, _scale_elems = plan_int4_arena(
+            model,
+            group_size=_INT4_GROUP_SIZE,
+        )
+        _int4_arena = Int4Arena(
+            device=device,
+            packed_bytes=_packed_bytes,
+            scale_elems=_scale_elems,
+            scale_dtype=dtype,
+        )
+
+        # Swap matching Linear → Int4Linear (packed buffers carved out
+        # of the shared arena). Pass ``dtype`` so Int4Linear.bias and
+        # the dequant output match the rest of the model.
         swap_linears_to_int4(
             model,
             device=device,
             dtype=dtype,
+            arena=_int4_arena,
         )
 
         # Class-promote every moshi StreamingMultiheadAttention so its
@@ -356,11 +387,13 @@ def build_lm_model(
         # of self-attention QKV stacks (40 SMHAs across the Helium +
         # Depformer) would stay bf16 and blow the Orin Nano budget.
         # The dequant subclass is a real subclass of moshi's class so
-        # downstream isinstance checks keep working.
+        # downstream isinstance checks keep working. Packed/scale
+        # buffers are carved from the same shared arena.
         swap_smha_to_int4(
             model,
             device=device,
             dtype=dtype,
+            arena=_int4_arena,
         )
 
         # Materialize the remaining meta tensors (embeddings, norms,
