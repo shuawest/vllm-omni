@@ -37,7 +37,6 @@ stage_args:
       skip_tokenizer_init: true  # PersonaPlex uses SentencePiece directly; no HF tokenizer mapping exists.
       max_num_batched_tokens: 16384
       max_model_len: 16384
-      custom_process_next_stage_input_func: vllm_omni.model_executor.stage_input_processors.personaplex.unified2mimi
     default_sampling_params:
       temperature: 0.7
       top_k: 25
@@ -68,6 +67,9 @@ stage_args:
       max_num_batched_tokens: 24576
       max_model_len: 24576
     engine_input_source: [0]
+    # Canonical top-level stage key (consumer stage). See personaplex.yaml
+    # for rationale.
+    custom_process_input_func: vllm_omni.model_executor.stage_input_processors.personaplex.unified2mimi
     final_output: true
     final_output_type: audio
     default_sampling_params:

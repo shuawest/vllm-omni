@@ -269,9 +269,15 @@ class PersonaPlexMimiDecoder(nn.Module):
         for j, idx in enumerate(valid_indices):
             # Trim to the actual number of samples for this request (Mimi's
             # frame→sample ratio is exactly ``sample_rate / frame_rate``).
+            # ``wav_batch`` is padded to the max ``total_frames`` in the
+            # batch; we keep only this request's own sample count. Use
+            # ``min(samples, wav_batch.shape[-1])`` as a safety clamp in
+            # case the codec ever returns a shorter waveform than the
+            # frame-rate math implies.
             total_frames = int(feature_lengths[j].item())
             samples = int(round(total_frames * (sr_val / self._mimi_kwargs.frame_rate)))
-            wav = wav_batch[j, 0, : max(samples, wav_batch.shape[-1])]
+            samples = min(samples, int(wav_batch.shape[-1]))
+            wav = wav_batch[j, 0, :samples]
             audios[idx] = wav.detach().to(dtype=torch.float32, device="cpu").reshape(-1)
 
         return OmniOutput(
