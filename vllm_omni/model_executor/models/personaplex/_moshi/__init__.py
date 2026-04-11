@@ -257,37 +257,64 @@ def build_lm_model(
 ) -> Any:
     """Construct a PersonaPlex ``LMModel`` and load its weights.
 
-    Wraps NVIDIA's ``moshi.models.loaders.get_moshi_lm``, which hardcodes the
-    PersonaPlex 7B v1 hyperparameters (including ``dep_q=16``) and applies
-    the two mandatory weight patches:
+    Dispatches between two loading paths:
 
-    1. Depformer ``self_attn`` in/out projection shape expand (``[1, 1, D, 3D]``
-       → ``[dep_q, 1, D, 3D]`` via ``torch.concat`` of per-step slices).
-    2. Copy keys ``0..7 → 8..15`` for ``depformer_in``, ``depformer_emb``,
-       ``linears``, and the depformer gating/attention projections, so that
-       the user-audio half of the dual-stream layer stack inherits the
-       trained Moshi-audio weights.
+    1. **bf16 path** (default). Delegates to NVIDIA's
+       ``moshi.models.loaders.get_moshi_lm``, which constructs the model
+       on ``meta``, loads the full bf16 state_dict, applies the two
+       historical patches (depformer ``self_attn`` shape expand + copy
+       ``gating/linears/depformer_in/depformer_emb`` keys ``0..7 →
+       8..15``), then ``assign=True`` s the tensors onto the model. For
+       the PersonaPlex checkpoint both patches are effectively no-ops
+       (``dep_q=16`` and all 16 gating groups ship pre-expanded), but we
+       keep using ``get_moshi_lm`` so that any future Moshi-format
+       checkpoints keep working through the same entry point.
 
-    These patches must happen **before** ``load_state_dict`` is called with
-    ``strict=False, assign=True``; ``get_moshi_lm`` handles the sequencing
-    correctly. We prefer calling it over reimplementing the patches here.
+    2. **int4 path**. Triggered when ``weights_path`` points at a file
+       produced by ``design/personaplex/scripts/quantize_personaplex_int4.py``
+       (detected via safetensors metadata ``quant.format ==
+       int4_g128_sym_v1``). This path:
+
+         a. Constructs the ``LMModel`` skeleton on ``device="meta"`` so
+            no weight memory is allocated.
+         b. Walks the skeleton and replaces every matching ``nn.Linear``
+            with an uninitialized :class:`Int4Linear` — packed uint8 +
+            fp16 scale buffers allocated on the real ``device``. The
+            meta-resident Linear weight never materializes.
+         c. Calls ``model.to_empty(device=device)`` to materialize the
+            remaining non-Int4 tensors (embeddings, norms, output
+            heads) as empty bf16 buffers on the real device.
+         d. Stream-loads the int4 checkpoint key-by-key into the packed
+            buffers (quantized rows) and state_dict slots (kept-bf16
+            rows) via :func:`stream_load_int4_state_dict`.
+
+       Peak GPU memory during step (d) never exceeds the int4
+       footprint (~5 GB for PersonaPlex-7B), which is what makes the
+       Orin Nano deployment possible.
 
     Args:
-        weights_path: Absolute path to the main ``model.safetensors`` file
-            in the PersonaPlex checkpoint directory.
+        weights_path: Absolute path to either ``model.safetensors``
+            (bf16 path) or ``model.int4.safetensors`` (int4 path).
         device: Torch device for the model.
-        dtype: Torch dtype; defaults to ``torch.bfloat16`` to match NVIDIA's
-            reference deployment.
-        copy_missing_weights: Forwarded to ``get_moshi_lm``. Leave at
-            ``True`` to get the 0..7 → 8..15 patch.
+        dtype: Compute dtype for activations and non-quantized weights;
+            defaults to ``torch.bfloat16`` to match NVIDIA's reference.
+            The int4 path dequantizes inside ``forward`` back to this
+            dtype before the matmul.
+        copy_missing_weights: Forwarded to ``get_moshi_lm`` on the bf16
+            path. Ignored on the int4 path because the checkpoint is
+            already fully expanded.
 
     Returns:
-        A ready-to-call ``LMModel`` instance.
+        A ready-to-call ``LMModel`` instance in ``eval()`` mode. On the
+        int4 path the module tree contains :class:`Int4Linear` modules
+        at every matching position.
     """
     try:
         import torch
 
         from moshi.models.loaders import get_moshi_lm
+        from moshi.models.lm import LMModel
+        from moshi.models.loaders import _lm_kwargs as _moshi_lm_kwargs
     except ImportError as e:
         raise ImportError(
             "PersonaPlex: cannot import ``moshi.models.loaders.get_moshi_lm``. "
@@ -297,6 +324,55 @@ def build_lm_model(
 
     if dtype is None:
         dtype = torch.bfloat16
+
+    # Late import to keep CPU-only unit tests importable even if torch.nn
+    # machinery isn't fully available.
+    from .._quant_int4 import (
+        is_int4_checkpoint,
+        stream_load_int4_state_dict,
+        swap_linears_to_int4,
+    )
+
+    if weights_path is not None and is_int4_checkpoint(weights_path):
+        # ---- int4 path ---------------------------------------------------
+        # Construct the LMModel skeleton on meta so no weight memory is
+        # allocated. We replicate the kwarg setup that get_moshi_lm uses
+        # internally (dep_q=16, copy of _lm_kwargs).
+        lm_kwargs = dict(_moshi_lm_kwargs)
+        lm_kwargs["dep_q"] = 16
+        model = LMModel(device="meta", dtype=dtype, **lm_kwargs)
+
+        # Swap matching Linear → Int4Linear (packed buffers allocated on
+        # ``device`` directly). Pass ``dtype`` so Int4Linear.bias and the
+        # dequant output match the rest of the model.
+        swapped = swap_linears_to_int4(
+            model,
+            device=device,
+            dtype=dtype,
+        )
+
+        # Materialize the remaining meta tensors (embeddings, norms,
+        # output heads, non-quantized Linears like text_linear and
+        # linears.*) as empty buffers on the real device. This does NOT
+        # touch Int4Linear.packed / scale because they are already real
+        # buffers.
+        model.to_empty(device=device)
+
+        # Stream-load the int4 checkpoint. ``strict_kept=False`` because
+        # the LMModel state_dict contains a few extra buffers (rotary
+        # caches, etc.) that don't roundtrip through the checkpoint.
+        stream_load_int4_state_dict(
+            model,
+            weights_path,
+            device=device,
+            strict_packed=True,
+            strict_kept=False,
+        )
+
+        model.eval()
+        return model
+
+    # ---- bf16 path (unchanged) -------------------------------------------
     return get_moshi_lm(
         weights_path,
         device=device,
