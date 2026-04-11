@@ -168,6 +168,36 @@ class PersonaPlexConfig(PretrainedConfig):
     def sample_rate(self) -> int:
         return self.mimi_kwargs.sample_rate
 
+    # -- Serialization ------------------------------------------------------
+    #
+    # ``PretrainedConfig.to_dict`` / ``to_json_string`` iterates over
+    # ``self.__dict__`` and JSON-encodes each value. Our ``lm_kwargs`` and
+    # ``mimi_kwargs`` hold dataclass instances, which ``json.dumps`` does not
+    # know how to serialize. vLLM's ``ModelConfig`` pipeline calls
+    # ``to_json_string`` via ``__repr__`` right after ``from_pretrained``,
+    # so without this override the AsyncOmniEngine orchestrator fails with:
+    #
+    #     TypeError: Object of type PersonaPlexLMKwargs is not JSON serializable
+    #
+    # Unwrap the dataclasses to plain dicts on the way out; keep the dataclass
+    # types live on the actual attributes so downstream code can still read
+    # ``hf_config.lm_kwargs.dep_q`` without a dict lookup.
+    def to_dict(self) -> dict:
+        import dataclasses as _dc
+        out = super().to_dict()
+        lm = out.get("lm_kwargs")
+        if _dc.is_dataclass(lm):
+            out["lm_kwargs"] = _dc.asdict(lm)
+        mimi = out.get("mimi_kwargs")
+        if _dc.is_dataclass(mimi):
+            out["mimi_kwargs"] = _dc.asdict(mimi)
+        # ``delays`` round-trips as a tuple inside ``asdict``; JSON wants a list.
+        if isinstance(out.get("lm_kwargs"), dict):
+            delays = out["lm_kwargs"].get("delays")
+            if isinstance(delays, tuple):
+                out["lm_kwargs"]["delays"] = list(delays)
+        return out
+
 
 __all__ = [
     "PersonaPlexConfig",
