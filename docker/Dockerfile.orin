@@ -76,6 +76,21 @@ COPY . ${COMMON_WORKDIR}/vllm-omni
 # which pulls x86_64-only fa3-fwd. We follow up with an explicit
 # install of the small Python-only deps the runtime actually needs
 # (the Mimi/Moshi wrapper, audio I/O, einops, etc.).
+#
+# Index URL override: the dustynv base image pins
+# ``pypi.jetson-ai-lab.dev`` as the default pip index (via
+# ``/etc/pip.conf``) so it can serve torch/vllm prebuilt aarch64
+# wheels. That server is not always reachable from GitHub-hosted
+# ARM runners (DNS resolution fails), and in any case it doesn't
+# mirror the pure-Python packages we need in this step. Force
+# ``PIP_INDEX_URL=https://pypi.org/simple/`` for *this* RUN only so
+# pip (and any build-backend subprocesses it spawns to install
+# setuptools/wheel/setuptools-scm) uses the public PyPI index. We
+# keep ``--extra-index-url`` pointed at the dustynv index as a
+# fallback in case a package is only published there.
+ENV PIP_INDEX_URL=https://pypi.org/simple/ \
+    PIP_EXTRA_INDEX_URL=https://pypi.jetson-ai-lab.dev/jp6/cu128
+
 RUN python3 -m pip install --no-cache-dir --no-deps \
         ${COMMON_WORKDIR}/vllm-omni && \
     python3 -m pip install --no-cache-dir \
