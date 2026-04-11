@@ -527,11 +527,20 @@ class PersonaPlexUnifiedForConditionalGeneration(nn.Module):
             if not isinstance(pre_encoded, torch.Tensor):
                 pre_encoded = torch.as_tensor(pre_encoded)
             pre_encoded = pre_encoded.to(dtype=torch.long)
-            # Normalize to ``[1, 8, 1]`` if caller gave us ``[8]`` or ``[8, 1]``.
+            # Normalize to ``[1, K, T]``. Callers may hand us any of
+            # ``[K]``, ``[K, T]``, ``[1, K]``, or ``[1, K, T]``; we always
+            # want ``[B=1, K, T]`` so the rest of the pipeline can assume
+            # codebook-major layout. Depformer step is already ``T=1``.
             if pre_encoded.ndim == 1:
+                # ``[K]`` → ``[1, K, 1]``
                 pre_encoded = pre_encoded.view(1, -1, 1)
             elif pre_encoded.ndim == 2:
-                pre_encoded = pre_encoded.unsqueeze(0)
+                if pre_encoded.shape[0] == 1:
+                    # ``[1, K]`` → ``[1, K, 1]``
+                    pre_encoded = pre_encoded.unsqueeze(-1)
+                else:
+                    # ``[K, T]`` → ``[1, K, T]``
+                    pre_encoded = pre_encoded.unsqueeze(0)
             update_dict["user_audio_codes_frame"] = pre_encoded
             return input_ids, input_embeds, update_dict
 
