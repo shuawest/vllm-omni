@@ -137,7 +137,16 @@ class PersonaPlexConfig(PretrainedConfig):
         self.num_attention_heads = self.lm_kwargs.num_heads
         self.num_hidden_layers = self.lm_kwargs.num_layers
         self.vocab_size = self.lm_kwargs.text_card
-        self.max_position_embeddings = self.lm_kwargs.context
+        # ``lm_kwargs.context`` (=3000) is Helium's *training* context length
+        # in frames. At inference PersonaPlex only ever drives ~750 frames
+        # (60 s @ 12.5 Hz), so RoPE positions stay far below 3000. vLLM's
+        # ``ModelConfig`` validator compares ``max_model_len`` (the stage
+        # yaml's *token* budget, 16384 for stage 0 / 24576 for stage 1 mimi)
+        # against ``max_position_embeddings``, which conflates two different
+        # things for a custom codec/AR model like this one. Expose a
+        # deliberately large upper bound so the validator passes; the real
+        # architectural limit is still enforced by ``lm_kwargs.context``.
+        self.max_position_embeddings = 32768
         self.num_codebooks = self.lm_kwargs.num_codebooks
 
         super().__init__(**kwargs)
