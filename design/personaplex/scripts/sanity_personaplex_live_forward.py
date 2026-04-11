@@ -121,18 +121,32 @@ def _synth_raw_waveform_frame(sample_rate: int, frame_size: int):
     return signal[None, :]
 
 
-def _make_stage0_output(moshi_audio_codes):
-    """Build a minimal ``PseudoStageOutput`` that ``unified2mimi`` will accept.
+def _make_stage0_wrapper(moshi_audio_codes):
+    """Build a fixture matching ``_validate_stage_inputs`` expectations.
 
-    The processor reads:
-      ``stage_list[0].finished``
-      ``stage_list[0].outputs[0].multimodal_output["moshi_audio_codes"]``
-    Everything else is inspected only for logging, so a ``SimpleNamespace``
-    tree is sufficient.
+    The real processor reads ``stage_list[stage_id].engine_outputs`` which
+    is a list of per-request output objects. Each per-request object
+    has ``.finished`` and ``.outputs[0].multimodal_output[...]``.
+
+    So the full structure is::
+
+        stage_list[0]
+            .engine_outputs[0]                              # request 0
+                .finished: bool
+                .outputs[0]
+                    .multimodal_output["moshi_audio_codes"]
     """
     import types as _types
-    inner = _types.SimpleNamespace(multimodal_output={"moshi_audio_codes": moshi_audio_codes})
-    return _types.SimpleNamespace(finished=True, outputs=[inner])
+    request_output = _types.SimpleNamespace(
+        finished=True,
+        outputs=[
+            _types.SimpleNamespace(
+                multimodal_output={"moshi_audio_codes": moshi_audio_codes},
+            ),
+        ],
+    )
+    stage_wrapper = _types.SimpleNamespace(engine_outputs=[request_output])
+    return stage_wrapper
 
 
 def main() -> int:
@@ -253,10 +267,10 @@ def main() -> int:
     frame_a = out1.multimodal_outputs["moshi_audio_codes"][0]  # [8]
     frame_b = out2.multimodal_outputs["moshi_audio_codes"][0]  # [8]
     q_by_t = torch.stack([frame_a, frame_b], dim=-1)           # [8, 2]
-    stage0_outputs = [_make_stage0_output(q_by_t)]
+    stage_list = [_make_stage0_wrapper(q_by_t)]
 
     mimi_inputs = unified2mimi(
-        stage_list=[stage0_outputs],
+        stage_list=stage_list,
         engine_input_source=[0],
     )
     assert len(mimi_inputs) == 1
