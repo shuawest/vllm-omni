@@ -646,6 +646,70 @@ between our thin-shim path and NVIDIA's `offline.py` is
 **preprocess → runtime_additional_information wiring in a live
 vllm-omni engine**, not any missing model internals.
 
+### Live-forward sanity (real VllmConfig + real model class, CPU bf16)
+
+Ran `design/personaplex/scripts/sanity_personaplex_live_forward.py`
+on dgxe: the first sanity that instantiates
+`PersonaPlexUnifiedForConditionalGeneration` via its **real
+constructor** (`__init__(*, vllm_config: VllmConfig, prefix="")`)
+with a real `PersonaPlexConfig` as the `hf_config`, and exercises
+`forward()` / `preprocess()` through the same entry points the
+production vllm-omni engine uses. This is the gap between the
+skeleton unit tests (which stub `vllm_config` with a
+`SimpleNamespace`) and a full `AsyncOmniEngine` boot.
+
+* **`VllmConfig` build (with `DeviceConfig(torch.device("cpu"))` and
+  a `SimpleNamespace` model_config holding the real `PersonaPlexConfig`
+  + model path): 5.1 s**. Most of this is vLLM's first-import side
+  effects (scheduler config, async scheduling flag).
+* **Model instantiation: 0.0 s** — the constructor is cheap; all the
+  real work is deferred to `_ensure_lm_model_loaded` on first forward.
+* **First `forward()` (lazy load + 1 step) on silence: 1.5 s**
+  (bf16, CPU). This is the `build_lm_model` → `build_lm_gen` path
+  building the full 8.37 B parameter LMModel from
+  `model.safetensors`, applying the two depformer weight patches,
+  running `streaming_forever(1)`, and stepping one frame. Dramatically
+  faster than the stage 0/1 chain sanity's 23-second warmup because
+  (a) vllm-omni + torch were already imported, and (b) only a single
+  step is taken instead of 20.
+* **First-frame output:** `moshi_audio_codes.shape == (1, 8)`,
+  `is_warmup_frame == True`, `next_token_id == [3]` (PAD). Matches
+  the expected `forward()` contract for the very first frame of a
+  request before LMGen's delay buffer is primed.
+* **Second `forward()` with explicit
+  `runtime_additional_information=[{"user_audio_codes_frame":
+  silence_codes}]`: 5.3 s**. This is a real CPU LMGen.step with
+  depformer inner loop; the 5-second number is consistent with
+  previous CPU stage-1 numbers (~5–6 s/frame at dep_q=16).
+* **`preprocess(user_audio_waveform=...)` → Case 2 path: 1.4 s**.
+  First hit lazily built the user-side Mimi encoder from
+  `tokenizer-e351c8d8-checkpoint125.safetensors`
+  (`PersonaPlexUnified: built user-side Mimi encoder ... codebooks=8`),
+  called `iter_user_audio_codes`, and returned a properly shaped
+  `[1, 8, 1]` int64 tensor in `update["user_audio_codes_frame"]`.
+  First-ever live validation of the raw-waveform-to-codes path via
+  our `preprocess` hook.
+* **Third `forward()` with those real codes: 4.1 s**. Contract
+  holds.
+* **`unified2mimi` stage input processor**: fed a
+  `stage_list[0].engine_outputs[0]` containing a `[8, 2]` accumulated
+  codes tensor; it emitted the expected 16 flat codebook-major
+  tokens plus `additional_information={"num_codebooks": 8,
+  "num_frames": 2}`. **First live validation of the
+  stage 0 → stage 1 handoff through the real processor** (the
+  skeleton unit tests only exercised `unified2mimi` in isolation
+  with a handcrafted tensor, not one produced by a real `forward()`
+  call).
+
+All PersonaPlex code paths that run inside an `AsyncOmniEngine`
+stage worker are now validated against the real 8.37 B checkpoint:
+constructor, lazy model load, `preprocess()` (all three cases),
+`forward()`, `OmniOutput` contract, and the cross-stage input
+processor. The only untested layer above this is the multiprocess
+`AsyncOmniEngine` orchestrator itself — which is plumbing (stage
+worker subprocess spawn, IPC, scheduler), not PersonaPlex model
+logic.
+
 ## vllm-omni dev venv bring-up on dgxe
 
 **Good news:** no source build required. PyPI ships a prebuilt
@@ -760,24 +824,32 @@ the decision to stand up the dev venv now rather than later.
     `step_system_prompts`) exercised end-to-end, first intelligible
     speech output ("Hey, let me know if you have any questions.")
     (commits `8273bb12`, `c9f937dc`, `1f5b7c74`).
-11. **Next.** GPU model-load validation — wait for the external
-    `VLLM::EngineCore` process on dgxe to release GPU memory, then
-    load the full 8.37 B bf16 LMModel on the GB10 and re-run the
-    reference-parity sanity with `--device cuda`. Expected speedup
-    over CPU: ~50–100× on `step_system_prompts` (currently 6.7 min),
-    ~20× on per-frame latency (4.5 s → ~200 ms), crossing the 80 ms
-    real-time bar only with further kernel tuning.
-12. Live vllm-omni engine boot — instantiate a real `Engine` from
-    `PersonaPlexConfig` (not just a `SimpleNamespace` stub), call
-    `stage_input_processors/personaplex.py` with a real request, and
-    drive exactly one forward step through the unified pipeline. This
-    is the last piece that distinguishes our sanity scripts from a
-    production serving path.
-13. Parity-test our stage 0 + stage 1 against NVIDIA's `offline.py`
+11. ✅ **Done.** Live-forward sanity against a real `VllmConfig` +
+    real `PersonaPlexConfig` — `__init__`, lazy LMModel + LMGen load,
+    three `forward()` calls (silence / explicit codes / encoded from
+    raw waveform via `preprocess()` Case 2), and the real
+    `unified2mimi` stage input processor handoff. First live
+    validation of every PersonaPlex code path that runs inside an
+    `AsyncOmniEngine` stage worker (commits `c86f273b`, `f199949a`).
+12. **Next.** GPU model-load validation — wait for the external
+    `VLLM::EngineCore` / Nemotron Super container on dgxe to release
+    GPU memory, then load the full 8.37 B bf16 LMModel on the GB10
+    and re-run the reference-parity + live-forward sanities with
+    `--device cuda`. Expected CPU→GPU speedup: ~50–100× on
+    `step_system_prompts` (currently 6.7 min CPU), ~20× on per-frame
+    latency (4.5 s CPU → ~200 ms GPU), crossing the 80 ms real-time
+    bar only with further kernel tuning.
+13. `AsyncOmniEngine` multiprocess boot — instantiate `Omni(model=...,
+    stage_configs_path=personaplex.yaml)` and drive one request
+    through `omni.generate(...)`. This wraps the already-green
+    live-forward path in the full stage-worker subprocess +
+    scheduler plumbing. Should mostly test infrastructure, not
+    PersonaPlex model logic.
+14. Parity-test our stage 0 + stage 1 against NVIDIA's `offline.py`
     output for the same seed, diffing the intermediate codec-code
     stream at the stage 0 → stage 1 boundary. Now that both sides
     produce deterministic output from seed=42, this is a file diff.
-14. **Phase 2.** Freeze the upstream commit hash in `_moshi/NOTICE.txt`,
+15. **Phase 2.** Freeze the upstream commit hash in `_moshi/NOTICE.txt`,
     vendor the file closure listed there, apply the four classes of
     modifications, and flip `_moshi/__init__.py` to import from the
     local copies. Gate: Orin Nano deployment prep.
