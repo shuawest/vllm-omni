@@ -331,6 +331,7 @@ def build_lm_model(
         is_int4_checkpoint,
         stream_load_int4_state_dict,
         swap_linears_to_int4,
+        swap_smha_to_int4,
     )
 
     if weights_path is not None and is_int4_checkpoint(weights_path):
@@ -345,7 +346,20 @@ def build_lm_model(
         # Swap matching Linear → Int4Linear (packed buffers allocated on
         # ``device`` directly). Pass ``dtype`` so Int4Linear.bias and the
         # dequant output match the rest of the model.
-        swapped = swap_linears_to_int4(
+        swap_linears_to_int4(
+            model,
+            device=device,
+            dtype=dtype,
+        )
+
+        # Class-promote every moshi StreamingMultiheadAttention so its
+        # ``in_proj_weight`` Parameter is replaced by packed uint8 buffers
+        # plus a dequant ``@property``. Without this step, the ~4.43 GB
+        # of self-attention QKV stacks (40 SMHAs across the Helium +
+        # Depformer) would stay bf16 and blow the Orin Nano budget.
+        # The dequant subclass is a real subclass of moshi's class so
+        # downstream isinstance checks keep working.
+        swap_smha_to_int4(
             model,
             device=device,
             dtype=dtype,
@@ -354,13 +368,14 @@ def build_lm_model(
         # Materialize the remaining meta tensors (embeddings, norms,
         # output heads, non-quantized Linears like text_linear and
         # linears.*) as empty buffers on the real device. This does NOT
-        # touch Int4Linear.packed / scale because they are already real
-        # buffers.
+        # touch Int4Linear.packed / scale or SMHA._in_proj_packed
+        # because they are already real buffers on ``device``.
         model.to_empty(device=device)
 
         # Stream-load the int4 checkpoint. ``strict_kept=False`` because
         # the LMModel state_dict contains a few extra buffers (rotary
         # caches, etc.) that don't roundtrip through the checkpoint.
+        # The loader handles both packed-Linear and packed-SMHA keys.
         stream_load_int4_state_dict(
             model,
             weights_path,

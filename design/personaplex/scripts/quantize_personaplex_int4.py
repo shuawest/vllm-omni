@@ -78,31 +78,36 @@ GROUP_SIZE = 128
 def should_quant(name: str, tensor: torch.Tensor) -> bool:
     """Return True if this tensor should be packed to int4.
 
-    We pack every 2-D ``<module>.weight`` tensor in the transformer +
-    depformer, but:
+    We pack two classes of 2-D weight tensors:
 
-    - explicitly keep **embeddings** and **output heads** at bf16
-      because per-channel quantization hurts their sparse-access
-      patterns more than it hurts dense matmuls;
+    1. Every ``<module>.weight`` belonging to an ``nn.Linear`` (these
+       become :class:`Int4Linear` at runtime), and
 
-    - explicitly keep **non-``.weight`` 2-D Parameters** (e.g. torch's
-      ``nn.MultiheadAttention.in_proj_weight``) at bf16 because they
-      have no matching :class:`Int4Linear` position in the runtime
-      model tree — they are direct module Parameters, not Linear
-      submodules, so the runtime loader cannot redirect them to an
-      ``Int4Linear`` instance without structural surgery on the MHA
-      module. See ``design/personaplex/13-quant-fit-check.md`` for
-      the numbers (this drops ~1.8 GB worth of depformer attention
-      projections out of the int4 bucket, but they are still
-      structurally required to stay bf16).
+    2. Every ``<module>.in_proj_weight`` belonging to a moshi
+       ``StreamingMultiheadAttention`` (these are dequantized via the
+       ``@property in_proj_weight`` on the int4-promoted SMHA — see
+       ``_quant_int4.swap_smha_to_int4`` for the runtime mechanism).
+
+    Both classes have a corresponding runtime hook in
+    ``_quant_int4.stream_load_int4_state_dict``. Anything else stays
+    bf16:
+
+    - **embeddings** (``emb.``, ``text_emb.``, ``depformer_emb.``,
+      ``depformer_text_emb.``) — sparse lookups, quantization hurts
+      vocabulary fidelity more than it helps;
+    - **output heads** (``text_linear``, ``linears.``) — same reason;
+    - any 2-D Parameter that is neither a ``.weight`` nor an
+      ``.in_proj_weight``.
+
+    Packing in_proj_weight reclaims ~4.43 GB on PersonaPlex (the
+    Helium + Depformer self-attention QKV stacks), which is the
+    difference between fitting and not-fitting Orin Nano 8 GB. See
+    ``design/personaplex/13-quant-fit-check.md`` for the breakdown.
     """
     if tensor.dim() != 2:
         return False
-    # Only quantize modules whose last path component is exactly ``weight``;
-    # that rejects ``in_proj_weight`` (torch MHA's flat QKV Parameter) while
-    # still catching every ``<linear>.weight`` we care about.
     tail = name.rsplit(".", 1)[-1] if "." in name else name
-    if tail != "weight":
+    if tail not in ("weight", "in_proj_weight"):
         return False
     # Embeddings — sparse lookups, keep bf16.
     if name.startswith("emb."):

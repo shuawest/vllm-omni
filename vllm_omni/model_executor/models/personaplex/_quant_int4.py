@@ -260,6 +260,310 @@ def swap_linears_to_int4(
     return swapped
 
 
+# -- Int4 StreamingMultiheadAttention ---------------------------------------
+#
+# Background. moshi's transformer doesn't use ``nn.MultiheadAttention``; it
+# defines a custom ``StreamingMultiheadAttention`` (SMHA) class whose
+# ``in_proj_weight`` is a plain ``nn.Parameter`` *attribute* (a reference to
+# a never-attached ``nn.Linear.weight``). The SMHA forward then calls
+# ``F.linear(query, self.in_proj_weight)`` (or ``multi_linear(...,
+# self.in_proj_weight, ...)`` for the depformer's per-step weight stack).
+#
+# Because there is no Linear submodule, our ``swap_linears_to_int4`` walker
+# can't reach it. Without packing this Parameter, the in_proj projections
+# stay bf16 and consume ~4.43 GB on PersonaPlex — enough on its own to
+# blow the Orin Nano 8 GB budget. See ``13-quant-fit-check.md`` for the
+# numbers.
+#
+# Strategy. We hot-swap the *instance class* of every SMHA from
+# ``StreamingMultiheadAttention`` to a subclass that:
+#
+#   1. Stores ``_in_proj_packed`` (uint8) and ``_in_proj_scale`` (fp16) as
+#      buffers (no Parameter for in_proj_weight at all).
+#   2. Exposes ``in_proj_weight`` as a ``@property`` that dequantizes to
+#      bf16 on read. Because ``@property`` is a data descriptor, it
+#      shadows ``nn.Module.__getattr__``'s lookup into ``_parameters``,
+#      so all existing call sites
+#      (``F.linear(query, self.in_proj_weight)`` and ``multi_linear(...,
+#      self.in_proj_weight, ...)``) keep working unchanged — they just
+#      see a freshly-dequanted bf16 tensor each call.
+#   3. Overrides ``_init_streaming_state`` to read device + dtype from
+#      the packed buffer + the recorded compute dtype, instead of
+#      hitting ``self.in_proj_weight.device`` (which would trigger a
+#      full dequant just to look at metadata).
+#
+# Class promotion (``m.__class__ = Int4StreamingMHA``) is the standard
+# Python idiom for "promote this instance to a subclass without
+# touching its data layout". It's safe here because the subclass adds
+# only buffers + a property + a method override — nothing that
+# changes ``__slots__`` or instance dict shape.
+
+
+class _Int4StreamingMHA:
+    """Mixin holding the int4 packed in_proj_weight + dequant property.
+
+    This class is *not* used directly. ``swap_smha_to_int4`` builds a
+    new dynamic subclass of ``StreamingMultiheadAttention`` (the moshi
+    class) that inherits from this mixin and uses it to override
+    ``in_proj_weight`` access. We have to delay the subclass creation
+    until import time of the moshi module so that ``Int4StreamingMHA``
+    is a real subclass of the moshi class — that way ``isinstance``
+    checks elsewhere in moshi keep returning True.
+    """
+
+    # Filled in by ``swap_smha_to_int4`` before any forward call.
+    _in_proj_packed: torch.Tensor
+    _in_proj_scale: torch.Tensor
+    _in_proj_in_features: int
+    _in_proj_out_features: int
+    _in_proj_group_size: int
+    _in_proj_in_padded: int
+    _in_proj_n_groups: int
+    _in_proj_dequant_dtype: torch.dtype
+
+    @property
+    def in_proj_weight(self) -> torch.Tensor:  # type: ignore[override]
+        """Dequantize the packed in_proj weight to ``[out, in]`` bf16.
+
+        Called once per ``F.linear`` / ``multi_linear`` invocation. The
+        dequant cost dominates the depformer self-attention forward (the
+        depformer calls this 16× per audio frame because of
+        ``weights_per_step``), so this is the obvious place to drop a
+        fused Triton kernel later.
+        """
+        packed = self._in_proj_packed
+        scale = self._in_proj_scale
+        out_f = self._in_proj_out_features
+        in_padded = self._in_proj_in_padded
+        n_groups = self._in_proj_n_groups
+        group = self._in_proj_group_size
+        dequant_dtype = self._in_proj_dequant_dtype
+
+        lo = packed & 0x0F
+        hi = (packed >> 4) & 0x0F
+        unp = torch.empty(
+            (out_f, in_padded),
+            dtype=torch.int8,
+            device=packed.device,
+        )
+        unp[:, 0::2] = lo.to(torch.int8)
+        unp[:, 1::2] = hi.to(torch.int8)
+        q = unp.to(dequant_dtype) - 8.0
+        # Pad q up to the group boundary if needed (group=128 + standard
+        # PersonaPlex shapes always divide evenly, but be defensive).
+        in_padded_group = n_groups * group
+        if in_padded_group != in_padded:
+            pad = in_padded_group - in_padded
+            q = torch.nn.functional.pad(q, (0, pad))
+        q = q.reshape(out_f, n_groups, group)
+        w = q * scale.to(dequant_dtype).unsqueeze(-1)
+        w = w.reshape(out_f, in_padded_group)
+        return w[:, : self._in_proj_in_features]
+
+    def _init_streaming_state(self, batch_size: int):
+        """Override to avoid dequantizing in_proj_weight just to read device/dtype.
+
+        moshi's stock implementation does ``device =
+        self.in_proj_weight.device`` and ``dtype = self.in_proj_weight.dtype``,
+        which would trigger a full dequant on every streaming-state
+        init. We read those from the packed buffer + the recorded
+        compute dtype instead. The rest of the init logic is identical
+        to the parent, so we just delegate after stashing the safe
+        properties.
+        """
+        # Re-implement the parent's logic without touching in_proj_weight.
+        from moshi.modules.transformer import _MHAState  # local import
+        from moshi.modules.kv_cache import RingKVCache  # local import
+
+        if self.context is None:
+            if self.weights_per_step:
+                capacity = self.weights_per_step
+            else:
+                raise RuntimeError(
+                    "Cannot create a streaming KVCache without a context to estimate capacity."
+                )
+        else:
+            capacity = self.context
+        device = self._in_proj_packed.device
+        dtype = self._in_proj_dequant_dtype
+        dim_per_head = self.embed_dim // self.num_heads
+        kv_cache = RingKVCache(
+            batch_size, self.num_heads, dim_per_head, capacity, device, dtype
+        )
+        return _MHAState(
+            kv_cache,
+            offset=torch.zeros(1, device=device, dtype=torch.long),
+            offset_cpu=0,
+        )
+
+
+# Cache for the dynamic subclass so we only build it once per process.
+_int4_smha_cls_cache: dict[type, type] = {}
+
+
+def _get_int4_smha_subclass(base_cls: type) -> type:
+    """Build (or fetch from cache) ``Int4StreamingMHA(base_cls, _Int4StreamingMHA)``.
+
+    The dynamic-subclass dance is needed because we want a real subclass
+    of moshi's actual class (so ``isinstance(m,
+    StreamingMultiheadAttention)`` keeps working) and we don't want to
+    import moshi at module-import time of this file (it has to stay
+    importable in CPU-only test envs without moshi installed).
+    """
+    cached = _int4_smha_cls_cache.get(base_cls)
+    if cached is not None:
+        return cached
+    new_cls = type(
+        f"Int4{base_cls.__name__}",
+        (_Int4StreamingMHA, base_cls),
+        {"__module__": __name__},
+    )
+    _int4_smha_cls_cache[base_cls] = new_cls
+    return new_cls
+
+
+def _smha_install_int4(
+    smha: nn.Module,
+    *,
+    in_features: int,
+    out_features: int,
+    group_size: int,
+    device: torch.device | str | None,
+    dequant_dtype: torch.dtype,
+) -> None:
+    """Mutate an SMHA instance in place: drop in_proj_weight Parameter,
+    register packed/scale buffers, hot-swap class to the int4 subclass.
+
+    After this returns, ``smha.in_proj_weight`` returns a freshly-
+    dequanted bf16 tensor on every read, and the original bf16
+    Parameter has been freed.
+    """
+    base_cls = type(smha)
+    int4_cls = _get_int4_smha_subclass(base_cls)
+
+    # Drop the bf16 Parameter slot.
+    if "in_proj_weight" in smha._parameters:
+        del smha._parameters["in_proj_weight"]
+    # Defensive: also clear it from __dict__ if some path stashed it there.
+    if "in_proj_weight" in smha.__dict__:
+        del smha.__dict__["in_proj_weight"]
+
+    # Compute packed shapes — must match the offline quantizer.
+    pad_in = (-in_features) % 2
+    in_padded = in_features + pad_in
+    n_groups = (in_padded + group_size - 1) // group_size
+    in_padded_group = n_groups * group_size
+
+    # Allocate empty packed/scale buffers on the target device. Filled
+    # later by the stream loader.
+    packed = torch.empty(
+        (out_features, in_padded // 2),
+        dtype=torch.uint8,
+        device=device,
+    )
+    scale = torch.empty(
+        (out_features, n_groups),
+        dtype=torch.float16,
+        device=device,
+    )
+    smha.register_buffer("_in_proj_packed", packed)
+    smha.register_buffer("_in_proj_scale", scale)
+
+    # Stash shape metadata so the property doesn't have to recompute.
+    smha._in_proj_in_features = int(in_features)
+    smha._in_proj_out_features = int(out_features)
+    smha._in_proj_group_size = int(group_size)
+    smha._in_proj_in_padded = int(in_padded)
+    smha._in_proj_n_groups = int(n_groups)
+    smha._in_proj_dequant_dtype = dequant_dtype
+
+    # Promote the instance to the int4 subclass. Must come after the
+    # _parameters delete so the property fully shadows lookups.
+    smha.__class__ = int4_cls
+
+
+def swap_smha_to_int4(
+    root: nn.Module,
+    *,
+    device: torch.device | str | None = None,
+    dtype: torch.dtype = torch.bfloat16,
+    group_size: int = GROUP_SIZE,
+) -> list[str]:
+    """Walk ``root`` and class-promote every SMHA to the int4 variant.
+
+    Reads the original ``in_proj_weight.shape`` (which is fine on a meta
+    skeleton — meta tensors carry shape but no storage), then deletes
+    the bf16 Parameter, allocates packed buffers on ``device``, and
+    flips ``__class__`` to the int4 subclass.
+
+    Returns the fully-qualified names of every SMHA that was swapped.
+    """
+    try:
+        from moshi.modules.transformer import StreamingMultiheadAttention
+    except ImportError as e:
+        raise ImportError(
+            "swap_smha_to_int4: cannot import "
+            "moshi.modules.transformer.StreamingMultiheadAttention"
+        ) from e
+
+    swapped: list[str] = []
+
+    for full_name, m in root.named_modules():
+        if not isinstance(m, StreamingMultiheadAttention):
+            continue
+        # Skip already-int4ed (idempotent).
+        if hasattr(m, "_in_proj_packed"):
+            swapped.append(full_name)
+            continue
+        # in_proj_weight may live as a Parameter or as an attribute that
+        # was set later — check both. On a fresh meta-init it's a
+        # Parameter in m._parameters.
+        w = m._parameters.get("in_proj_weight", None)
+        if w is None:
+            w = getattr(m, "in_proj_weight", None)
+        if w is None:
+            # Some SMHA instances are constructed with skip_self_attn or
+            # similar — nothing to pack.
+            continue
+        out_features, in_features = int(w.shape[0]), int(w.shape[1])
+        _smha_install_int4(
+            m,
+            in_features=in_features,
+            out_features=out_features,
+            group_size=group_size,
+            device=device,
+            dequant_dtype=dtype,
+        )
+        swapped.append(full_name)
+    return swapped
+
+
+def smha_copy_packed_in_proj_(
+    smha: nn.Module,
+    packed: torch.Tensor,
+    scale: torch.Tensor,
+) -> None:
+    """Copy packed in_proj_weight buffers into an int4-promoted SMHA.
+
+    Used by the stream loader. Mirrors ``Int4Linear.copy_packed_``.
+    """
+    if not hasattr(smha, "_in_proj_packed"):
+        raise TypeError(
+            f"smha_copy_packed_in_proj_: {type(smha).__name__} has no "
+            f"_in_proj_packed buffer; was swap_smha_to_int4 called?"
+        )
+    assert packed.shape == smha._in_proj_packed.shape, (
+        f"smha_copy_packed_in_proj_: packed shape {tuple(packed.shape)} "
+        f"!= buffer shape {tuple(smha._in_proj_packed.shape)}"
+    )
+    assert scale.shape == smha._in_proj_scale.shape, (
+        f"smha_copy_packed_in_proj_: scale shape {tuple(scale.shape)} "
+        f"!= buffer shape {tuple(smha._in_proj_scale.shape)}"
+    )
+    smha._in_proj_packed.copy_(packed.to(smha._in_proj_packed.dtype))
+    smha._in_proj_scale.copy_(scale.to(smha._in_proj_scale.dtype))
+
+
 # -- Stream loader -----------------------------------------------------------
 
 
@@ -320,14 +624,23 @@ def stream_load_int4_state_dict(
     if key_remap is None:
         key_remap = lambda k: k
 
-    # Build a lookup for the module tree.
+    # Build lookups for the module tree.
     #
-    # * int4 modules: dict name -> Int4Linear
-    # * kept state-dict slots: names as listed by module.state_dict()
+    # * int4_modules:    name -> Int4Linear instance        (Linear.weight path)
+    # * int4_smhas:      name -> SMHA instance with packed in_proj_weight buffers
+    # * sd:              state_dict slot name -> Tensor     (kept-bf16 path)
     int4_modules: dict[str, Int4Linear] = {}
+    int4_smhas: dict[str, nn.Module] = {}
     for mname, m in module.named_modules():
         if isinstance(m, Int4Linear):
             int4_modules[mname] = m
+        elif hasattr(m, "_in_proj_packed"):
+            # An SMHA that's been class-promoted by ``swap_smha_to_int4``.
+            # We don't isinstance-check ``StreamingMultiheadAttention`` here
+            # because that would force a moshi import; the duck-type check
+            # on ``_in_proj_packed`` is sufficient and lets the loader stay
+            # importable in CPU-only test envs.
+            int4_smhas[mname] = m
 
     sd = module.state_dict()
 
@@ -344,6 +657,7 @@ def stream_load_int4_state_dict(
 
         stats = {
             "num_packed": 0,
+            "num_packed_smha": 0,
             "num_kept": 0,
             "missing_packed": [],
             "missing_kept": [],
@@ -351,15 +665,46 @@ def stream_load_int4_state_dict(
             "group": group,
         }
 
-        # -- Packed tensors → Int4Linear.copy_packed_ ------------------------
+        # -- Packed tensors → Int4Linear / SMHA buffers ----------------------
+        #
+        # A packed key can take one of two shapes:
+        #
+        #   <module>.weight             -> Int4Linear at <module>
+        #   <module>.in_proj_weight     -> int4-promoted SMHA at <module>
+        #
+        # Anything else is a hard error (the offline quantizer should never
+        # produce a packed key in any other shape).
         for orig_key in packed_keys:
             remapped = key_remap(orig_key)
-            # Packed key always points at a `.weight` of an nn.Linear that
-            # has been swapped to Int4Linear. The module name is the Linear
-            # parent (strip the trailing ".weight").
+
+            if remapped.endswith(".in_proj_weight"):
+                mod_name = remapped[: -len(".in_proj_weight")]
+                smha = int4_smhas.get(mod_name)
+                if smha is None:
+                    msg = (
+                        f"stream_load_int4_state_dict: no int4-promoted SMHA at "
+                        f"{mod_name!r} (from packed in_proj key {orig_key!r}). "
+                        f"Was swap_smha_to_int4(...) called before the loader?"
+                    )
+                    if strict_packed:
+                        raise KeyError(msg)
+                    stats["missing_packed"].append(mod_name)
+                    continue
+                packed = f.get_tensor(f"{orig_key}.q")
+                scale = f.get_tensor(f"{orig_key}.scale")
+                smha_copy_packed_in_proj_(smha, packed, scale)
+                stats["num_packed_smha"] += 1
+                if verbose:
+                    print(
+                        f"  [int4 smha] {mod_name}: {tuple(packed.shape)} u8 + "
+                        f"{tuple(scale.shape)} f16"
+                    )
+                continue
+
             if not remapped.endswith(".weight"):
                 raise ValueError(
-                    f"packed key {orig_key!r} (remapped {remapped!r}) does not end with '.weight'"
+                    f"packed key {orig_key!r} (remapped {remapped!r}) is "
+                    f"neither a '.weight' nor an '.in_proj_weight'"
                 )
             mod_name = remapped[: -len(".weight")]
             target = int4_modules.get(mod_name)
@@ -402,9 +747,13 @@ def stream_load_int4_state_dict(
             stats["num_kept"] += 1
 
     if verbose:
-        print(f"  packed={stats['num_packed']} kept={stats['num_kept']} "
-              f"missing_packed={len(stats['missing_packed'])} "
-              f"missing_kept={len(stats['missing_kept'])}")
+        print(
+            f"  packed_linear={stats['num_packed']} "
+            f"packed_smha={stats['num_packed_smha']} "
+            f"kept={stats['num_kept']} "
+            f"missing_packed={len(stats['missing_packed'])} "
+            f"missing_kept={len(stats['missing_kept'])}"
+        )
 
     return stats
 
@@ -414,6 +763,8 @@ __all__ = [
     "GROUP_SIZE",
     "Int4Linear",
     "swap_linears_to_int4",
+    "swap_smha_to_int4",
+    "smha_copy_packed_in_proj_",
     "stream_load_int4_state_dict",
     "read_int4_metadata",
     "is_int4_checkpoint",
