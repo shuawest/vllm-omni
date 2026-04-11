@@ -1,0 +1,109 @@
+# Dockerfile.orin — vllm-omni for Jetson Orin Nano Super (JetPack r36.4.0).
+#
+# Target hardware: Jetson Orin Nano Super 8 GB (orinw), aarch64,
+# CUDA 12.6 via JetPack r36.4.0, sm_87.
+#
+# Base image strategy
+# -------------------
+#
+# We layer on top of one of dustynv/jetson-containers's prebuilt JetPack-
+# aarch64 vLLM images rather than rolling our own torch/vllm wheels:
+#
+#   dustynv/vllm:<vllm_ver>-r36.4-cu128-24.04
+#
+# This ships:
+#   - PyTorch wheel for sm_87 with CUDA 12.8 (binary-compatible with the
+#     CUDA 12.6 driver that JetPack r36.4.0 installs on the Orin)
+#   - vLLM built against that torch
+#   - flash-attn / xformers as available on aarch64
+#   - Python 3.10 + apt deps that vLLM needs
+#
+# Confirmed available tags on docker.io/dustynv/vllm at the time this
+# file was written:
+#   0.9.2-r36.4-cu128-24.04   (default — newest pinned vLLM)
+#   0.8.6-r36.4-cu128-24.04
+#   r36.4-cu128-24.04         (rolling latest, no pinned vllm version)
+#
+# We add only the vllm-omni source + a few extras (sox/ffmpeg for the
+# Mimi audio path) on top. The full image lands around ~12 GB; the
+# container itself starts in ~3-5 s on the Orin.
+#
+# If we want to drop to a smaller, fully-controlled base later, the
+# alternative is `nvcr.io/nvidia/l4t-jetpack:r36.4.0` plus self-built
+# torch + vllm — that path is documented in design/personaplex/
+# 14-orin-deploy.md (TBD) but is not the v1 deployment lane.
+#
+# Build flags
+# -----------
+#
+# This Dockerfile is meant to be built on a native aarch64 runner
+# (GitHub's `ubuntu-24.04-arm` hosted runner, or the orinw box itself).
+# Cross-builds via QEMU work but are ~10× slower and we hit OOM on the
+# pip resolve step on the free `ubuntu-latest` x86_64 runner.
+
+ARG BASE_IMAGE=dustynv/vllm:0.9.2-r36.4-cu128-24.04
+FROM ${BASE_IMAGE}
+
+ARG COMMON_WORKDIR=/app
+WORKDIR ${COMMON_WORKDIR}
+
+# Step 1 — Audio + tooling deps. The Mimi codec path needs ffmpeg/sox at
+# runtime; jq is used by some of the design/personaplex/scripts.
+# DEBIAN_FRONTEND avoids tzdata interactive prompts on the apt install.
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+        ffmpeg \
+        git \
+        sox \
+        libsox-fmt-all \
+        jq \
+        ca-certificates && \
+    apt-get clean && \
+    rm -rf /var/lib/apt/lists/*
+
+RUN mkdir -p ${COMMON_WORKDIR}/vllm-omni
+
+# Step 2 — Copy vllm-omni source. We deliberately copy *after* the apt
+# layer so source-only edits don't bust the apt cache layer.
+COPY . ${COMMON_WORKDIR}/vllm-omni
+
+# Step 3 — Install vllm-omni against the base's existing Python.
+#
+# We use --no-deps because the base image already has the heavy
+# pytorch/vllm/flash-attn wheels pinned for aarch64 + sm_87, and a
+# normal `pip install .` would try to resolve `requirements/cuda.txt`
+# which pulls x86_64-only fa3-fwd. We follow up with an explicit
+# install of the small Python-only deps the runtime actually needs
+# (the Mimi/Moshi wrapper, audio I/O, einops, etc.).
+RUN python3 -m pip install --no-cache-dir --no-deps \
+        ${COMMON_WORKDIR}/vllm-omni && \
+    python3 -m pip install --no-cache-dir \
+        "av>=14.0.0" \
+        "omegaconf>=2.3.0" \
+        "librosa>=0.11.0" \
+        "resampy>=0.4.3" \
+        "soundfile>=0.13.1" \
+        "tqdm>=4.66.0" \
+        "einops>=0.8.1" \
+        "prettytable>=3.8.0" \
+        "pyzmq>=25.0.0" \
+        "janus>=1.0.0" \
+        "pydub" \
+        "safetensors" \
+        "sentencepiece"
+
+RUN ln -sf /usr/bin/python3 /usr/local/bin/python || true
+
+# Step 4 — Bake in the PersonaPlex stage configs path so the entrypoint
+# can find them without an explicit --stage-configs flag during demos.
+ENV VLLM_OMNI_STAGE_CONFIGS=${COMMON_WORKDIR}/vllm-omni/vllm_omni/model_executor/stage_configs
+
+# Step 5 — Smoke import. If the image can't even import vllm_omni +
+# the personaplex package, the build should fail right here, not at
+# `docker run` time on the Orin. We import-only and then exit so the
+# build stays hermetic (no model download required).
+RUN python3 -c "import vllm_omni; import vllm_omni.model_executor.models.personaplex; print('vllm_omni + personaplex import ok')"
+
+ENTRYPOINT []
+CMD ["bash"]
