@@ -59,7 +59,11 @@ def main() -> int:
     print("=" * 70)
 
     model_path = _find_personaplex_snapshot()
-    stage_configs = "vllm_omni/model_executor/stage_configs/personaplex.yaml"
+    # Use the CPU variant if CUDA is hidden; otherwise use the GPU yaml.
+    if os.environ.get("CUDA_VISIBLE_DEVICES") == "":
+        stage_configs = "vllm_omni/model_executor/stage_configs/personaplex_cpu.yaml"
+    else:
+        stage_configs = "vllm_omni/model_executor/stage_configs/personaplex.yaml"
     print(f"model_path  : {model_path}")
     print(f"stage yaml  : {stage_configs}")
 
