@@ -35,6 +35,7 @@ stage_args:
       engine_output_type: latent
       gpu_memory_utilization: 0.6
       distributed_executor_backend: "mp"
+      skip_tokenizer_init: true    # PersonaPlex uses SentencePiece directly; no HF AutoTokenizer mapping exists.
       # One Moshi frame ≈ 17 tokens (1 text + 16 audio) of per-step state;
       # 12.5 fps * 60 s of audio = 12750 tokens ≈ 13k. Round up for headroom.
       max_num_batched_tokens: 16384
@@ -68,6 +69,7 @@ stage_args:
       engine_output_type: audio
       gpu_memory_utilization: 0.2
       distributed_executor_backend: "mp"
+      skip_tokenizer_init: true
       # Flat stream is codebook-major: Q=8 codebooks * 750 frames = 6000 tokens.
       # 4x headroom = 24k.
       max_num_batched_tokens: 24576

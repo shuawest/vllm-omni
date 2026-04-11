@@ -34,6 +34,7 @@ stage_args:
       gpu_memory_utilization: 0.6
       distributed_executor_backend: "mp"
       device: "cpu"   # Force DeviceConfig(device="cpu"); otherwise vLLM's auto-detect picks "cuda" on dgxe even with CUDA_VISIBLE_DEVICES="".
+      skip_tokenizer_init: true  # PersonaPlex uses SentencePiece directly; no HF tokenizer mapping exists.
       max_num_batched_tokens: 16384
       max_model_len: 16384
       custom_process_next_stage_input_func: vllm_omni.model_executor.stage_input_processors.personaplex.unified2mimi
@@ -63,6 +64,7 @@ stage_args:
       gpu_memory_utilization: 0.2
       distributed_executor_backend: "mp"
       device: "cpu"
+      skip_tokenizer_init: true
       max_num_batched_tokens: 24576
       max_model_len: 24576
     engine_input_source: [0]
