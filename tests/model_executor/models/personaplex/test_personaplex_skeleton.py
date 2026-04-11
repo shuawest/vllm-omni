@@ -244,6 +244,46 @@ def test_unified2mimi_flattens_codebook_major(monkeypatch):
     assert inputs[0]["additional_information"] == {"num_codebooks": 8, "num_frames": 3}
 
 
+def test_unified2mimi_transposes_accumulated_t_q_to_q_t(monkeypatch):
+    """When the ``MultimodalOutputProcessor`` concatenates per-frame
+    ``[1, Q=8]`` codes via ``torch.cat(..., dim=0)``, ``audio_codes``
+    arrives here with shape ``[T, Q=8]`` (time on axis 0). The input
+    processor must transpose back to codebook-major ``[Q, T]`` before
+    flattening, otherwise the stage-1 Mimi decoder's ``reshape(Q, T)``
+    produces frame-major codes that decode to garbage.
+    """
+    from vllm_omni.model_executor.stage_input_processors import personaplex as sip
+
+    # 5 frames × 8 codebooks, accumulator layout: row r = frame r, column c = codebook c.
+    # Codebook c's column values are ``[c*10, c*10+1, c*10+2, c*10+3, c*10+4]``.
+    t = 5
+    q = 8
+    codes_tq = torch.stack(
+        [torch.arange(q, dtype=torch.long) * 10 + f for f in range(t)],
+        dim=0,
+    )  # [T=5, Q=8]
+    assert codes_tq.shape == (t, q)
+
+    fake_outputs = [_fake_unified_output(codes_tq)]
+    import vllm_omni.model_executor.stage_input_processors.qwen3_omni as q_mod
+    monkeypatch.setattr(q_mod, "_validate_stage_inputs", lambda stages, src: fake_outputs)
+
+    inputs = sip.unified2mimi(stage_list=[], engine_input_source=[0])
+    assert len(inputs) == 1
+    flat = inputs[0]["prompt_token_ids"]
+
+    # Codebook-major expectation: cb0 across frames 0..4, cb1 across frames 0..4, ...
+    expected = []
+    for cb in range(q):
+        for f in range(t):
+            expected.append(cb * 10 + f)
+    assert flat == expected, (
+        f"Expected codebook-major flatten of transposed [Q, T], "
+        f"got {flat[:16]}... vs expected {expected[:16]}..."
+    )
+    assert inputs[0]["additional_information"] == {"num_codebooks": q, "num_frames": t}
+
+
 def test_unified2mimi_slices_dual_stream_to_moshi_half(monkeypatch):
     """If stage 0 ever leaks the full [16, T] dual-stream buffer, we slice
     down to the Moshi-audio half [0..7] before handing it to Mimi."""

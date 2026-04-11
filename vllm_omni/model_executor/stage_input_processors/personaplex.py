@@ -78,22 +78,75 @@ def unified2mimi(
             codes = torch.as_tensor(codes)
         codes = codes.to(dtype=torch.long)
 
-        # Stage 0 may have emitted the full dual-stream ``[16, T]`` buffer
-        # by mistake during development; defensively slice to the Moshi half
-        # if so. The published design contract is that stage 0 emits
-        # ``[8, T]`` already.
-        if codes.ndim == 2 and codes.shape[0] >= 2 * _MIMI_DECODE_CODEBOOKS:
-            logger.debug(
-                "PersonaPlex unified2mimi: slicing dual-stream [%d, T] → "
-                "Moshi-half [%d, T] for request %d.",
-                codes.shape[0], _MIMI_DECODE_CODEBOOKS, request_idx,
-            )
-            codes = codes[:_MIMI_DECODE_CODEBOOKS, :]
+        # -----------------------------------------------------------------
+        # Shape normalization: accumulated vs single-frame layouts.
+        #
+        # Stage 0's per-step ``forward()`` returns
+        # ``multimodal_outputs["moshi_audio_codes"]`` as ``[1, Q=8]`` — a
+        # single frame with the vllm-omni required ``shape[0]==num_tokens``
+        # invariant. vllm-omni's ``MultimodalOutputProcessor`` accumulates
+        # these via ``torch.cat(..., dim=0)`` across frames, so by the time
+        # this input processor runs, ``audio_codes`` has shape ``[T, Q=8]``
+        # (T = number of frames produced by stage 0, time on axis 0).
+        #
+        # Downstream ``PersonaPlexMimiDecoder.forward`` needs the tensor in
+        # the ``[Q, T]`` codebook-major layout because it ``reshape(q, T)``
+        # the flat prompt to get back a dense Mimi code matrix. That means
+        # we must **transpose** ``[T, Q]`` → ``[Q, T]`` before flattening.
+        #
+        # We also accept ``[Q, T]`` directly (e.g. from the standalone
+        # ``sanity_personaplex_live_forward.py`` harness that stacks frames
+        # manually via ``torch.stack(..., dim=-1)``); the heuristic is
+        # "whichever axis equals Q is the codebook axis".
+        # -----------------------------------------------------------------
+        q_dec = _MIMI_DECODE_CODEBOOKS
 
-        if codes.ndim != 2:
+        if codes.ndim == 1:
+            # ``[Q]`` — a single frame dropped through without the
+            # batch/num_tokens axis. Treat as ``[Q, T=1]``.
+            if codes.shape[0] != q_dec:
+                logger.error(
+                    "PersonaPlex unified2mimi: 1-D codes of length %d; "
+                    "expected %d. Dropping request %d.",
+                    codes.shape[0], q_dec, request_idx,
+                )
+                continue
+            codes = codes.view(q_dec, 1)
+        elif codes.ndim == 2:
+            # Dual-stream fallback: if the full ``[16, T]`` buffer leaked
+            # through, slice to the Moshi half.
+            if codes.shape[0] >= 2 * q_dec:
+                logger.debug(
+                    "PersonaPlex unified2mimi: slicing dual-stream [%d, T] "
+                    "→ Moshi-half [%d, T] for request %d.",
+                    codes.shape[0], q_dec, request_idx,
+                )
+                codes = codes[:q_dec, :]
+            elif codes.shape[0] == q_dec and codes.shape[1] != q_dec:
+                # Already ``[Q=8, T]`` — nothing to do.
+                pass
+            elif codes.shape[1] == q_dec:
+                # Accumulated per-frame layout ``[T, Q=8]``. This is the
+                # common case when the MultimodalOutputProcessor
+                # ``torch.cat(..., dim=0)`` concatenates per-step
+                # ``[1, 8]`` tensors. Transpose to ``[Q, T]``.
+                logger.debug(
+                    "PersonaPlex unified2mimi: transposing accumulated "
+                    "[T=%d, Q=%d] → [Q, T] for request %d.",
+                    codes.shape[0], codes.shape[1], request_idx,
+                )
+                codes = codes.transpose(0, 1).contiguous()
+            else:
+                logger.error(
+                    "PersonaPlex unified2mimi: 2-D codes with shape %s — "
+                    "neither axis matches Q=%d. Dropping request %d.",
+                    tuple(codes.shape), q_dec, request_idx,
+                )
+                continue
+        else:
             logger.error(
-                "PersonaPlex unified2mimi: expected 2-D [Q, T] codes, got shape %s. "
-                "Dropping request %d.",
+                "PersonaPlex unified2mimi: expected 1-D or 2-D [Q, T] codes, "
+                "got shape %s. Dropping request %d.",
                 tuple(codes.shape), request_idx,
             )
             continue
