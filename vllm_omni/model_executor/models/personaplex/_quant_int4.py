@@ -184,7 +184,7 @@ class Int4Arena:
 def plan_int4_arena(
     root: nn.Module,
     *,
-    should_quantize: "Callable[[str, nn.Linear], bool] | None" = None,
+    should_quantize: Callable[[str, nn.Linear], bool] | None = None,
     group_size: int = GROUP_SIZE,
 ) -> tuple[int, int]:
     """Compute ``(packed_bytes, scale_elems)`` required by an int4 swap.
@@ -276,7 +276,7 @@ class Int4Linear(nn.Module):
         group_size: int = GROUP_SIZE,
         device: torch.device | str | None = None,
         dtype: torch.dtype = torch.bfloat16,
-        arena: "Int4Arena | None" = None,
+        arena: Int4Arena | None = None,
     ):
         super().__init__()
         self.in_features = int(in_features)
@@ -440,7 +440,7 @@ def swap_linears_to_int4(
     device: torch.device | str | None = None,
     dtype: torch.dtype = torch.bfloat16,
     group_size: int = GROUP_SIZE,
-    arena: "Int4Arena | None" = None,
+    arena: Int4Arena | None = None,
 ) -> list[str]:
     """Walk ``root`` and replace matching ``nn.Linear`` with :class:`Int4Linear`.
 
@@ -643,7 +643,7 @@ def _smha_install_int4(
     group_size: int,
     device: torch.device | str | None,
     dequant_dtype: torch.dtype,
-    arena: "Int4Arena | None" = None,
+    arena: Int4Arena | None = None,
 ) -> None:
     """Mutate an SMHA instance in place: drop in_proj_weight Parameter,
     register packed/scale buffers, hot-swap class to the int4 subclass.
@@ -711,7 +711,7 @@ def swap_smha_to_int4(
     device: torch.device | str | None = None,
     dtype: torch.dtype = torch.bfloat16,
     group_size: int = GROUP_SIZE,
-    arena: "Int4Arena | None" = None,
+    arena: Int4Arena | None = None,
 ) -> list[str]:
     """Walk ``root`` and class-promote every SMHA to the int4 variant.
 
