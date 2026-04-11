@@ -126,6 +126,14 @@ class PersonaPlexUnifiedForConditionalGeneration(nn.Module):
         self._lm_gen = None    # NVIDIA ``LMGen`` wrapper that owns streaming state
         self._streaming_active = False  # True once streaming_forever(B) has been called
         self._frame_idx: int = 0        # Frames emitted for the current request
+
+        # Encoder-side Mimi codec (lazy), used by ``preprocess()`` to turn
+        # raw user-audio waveform chunks into ``[1, 8, 1]`` code columns. Kept
+        # separate from the decoder-side Mimi in ``PersonaPlexMimiDecoder`` so
+        # their streaming conv caches never cross-contaminate — same pattern
+        # as NVIDIA's ``offline.py`` (mimi / other_mimi split).
+        self._user_mimi_encoder = None
+        self._user_encoder_streaming_active = False
         self._prefix = prefix
 
     # -- Lazy real-model loader ----------------------------------------------
@@ -339,25 +347,235 @@ class PersonaPlexUnifiedForConditionalGeneration(nn.Module):
             "is_warmup": False,
         }
 
-    # -- Runner interface stubs ----------------------------------------------
+    # -- Runner interface: embeddings ----------------------------------------
 
-    def preprocess(self, *args, **kwargs) -> Any:
-        """Encode user-audio waveform into Mimi codes during prefill.
+    def embed_input_ids(self, input_ids: torch.Tensor, **_: Any) -> torch.Tensor:
+        """Return a placeholder embedding tensor.
 
-        PersonaPlex's unified stage needs the user's speech as pre-encoded
-        Mimi codebook rows, not as a raw waveform. We do that here instead of
-        in an input processor so the encode runs on the stage-0 GPU.
+        vLLM-Omni's runner calls ``embed_input_ids`` when it needs an
+        ``input_embeds`` tensor but only has ``input_ids``. PersonaPlex is
+        driven by codec codes piped via ``runtime_additional_information``,
+        NOT by ``input_ids`` — so we return a zero column per token, just
+        large enough for the runner's shape bookkeeping.
 
-        **Status:** placeholder — forwards to the upstream preprocess without
-        modification. The real implementation will:
-
-        1. Pull ``multi_modal_data["audio"]`` from the prompt.
-        2. Run ``self._lm_model.mimi_encoder.encode(waveform)`` to get
-           ``[n_q, T_user]`` codes.
-        3. Slice to the user-audio half (``[AUDIO_TOKENS_PER_STREAM:, :]``).
-        4. Inject the result as ``additional_information["user_audio_codes"]``.
+        This matches ``PersonaPlexMimiDecoder.embed_input_ids`` and the
+        Fish Speech / Qwen3-TTS pattern of "return something of the right
+        shape; the value is unused".
         """
-        return None
+        if input_ids is None or input_ids.numel() == 0:
+            return torch.empty(
+                (0, 1),
+                device=input_ids.device if input_ids is not None else "cpu",
+                dtype=torch.float32,
+            )
+        return torch.zeros(
+            (int(input_ids.shape[0]), 1),
+            device=input_ids.device,
+            dtype=torch.float32,
+        )
+
+    # -- Runner interface: user-audio encoding (lazy) ------------------------
+
+    def _ensure_user_mimi_encoder(self) -> Any:
+        """Lazily build a streaming Mimi encoder for user-side audio.
+
+        ``preprocess()`` needs to turn raw waveform chunks into
+        ``[1, 8, 1]`` Mimi code columns for LMGen's user-audio input rows.
+        We keep this encoder completely separate from the decoder-side
+        ``MimiModel`` instance in ``PersonaPlexMimiDecoder`` (and from any
+        encoder state LMModel may carry internally) so that encoder and
+        decoder streaming conv caches never cross-contaminate — same
+        architectural choice as NVIDIA's ``offline.py``.
+
+        The weights file is the sibling
+        ``tokenizer-*-checkpoint*.safetensors`` next to
+        ``model.safetensors``; we reuse
+        ``PersonaPlexMimiDecoder._MIMI_WEIGHTS_GLOB`` conventions via a
+        local glob so this method doesn't have to import that class.
+        """
+        if self._user_mimi_encoder is not None:
+            return self._user_mimi_encoder
+
+        import glob as _glob
+
+        from ._moshi import build_mimi_codec
+
+        model_path: str = self.vllm_config.model_config.model
+        mimi_candidates = sorted(
+            _glob.glob(os.path.join(model_path, "tokenizer-*-checkpoint*.safetensors"))
+        )
+        if not mimi_candidates:
+            raise FileNotFoundError(
+                f"PersonaPlexUnified: no Mimi encoder weights found in "
+                f"{model_path!r}. Expected ``tokenizer-*-checkpoint*.safetensors``."
+            )
+        device = self.vllm_config.device_config.device
+        encoder = build_mimi_codec(
+            mimi_candidates[0],
+            device=device,
+            num_codebooks_decode=self.lm_kwargs.AUDIO_TOKENS_PER_STREAM,
+        )
+        encoder.eval()
+        self._user_mimi_encoder = encoder
+        logger.info(
+            "PersonaPlexUnified: built user-side Mimi encoder from %s "
+            "(device=%s, codebooks=%d).",
+            mimi_candidates[0], device, self.lm_kwargs.AUDIO_TOKENS_PER_STREAM,
+        )
+        return encoder
+
+    def _reset_user_encoder_for_new_request(self) -> None:
+        """Reset the streaming state on the user-audio Mimi encoder.
+
+        Must be kept in lockstep with ``_reset_for_new_request`` on LMGen —
+        if one resets and the other doesn't, the encoder's conv cache will
+        leak audio from the previous request into the next.
+        """
+        if self._user_mimi_encoder is None:
+            return
+        if not self._user_encoder_streaming_active:
+            self._user_mimi_encoder.streaming_forever(1)
+            self._user_encoder_streaming_active = True
+        else:
+            self._user_mimi_encoder.reset_streaming()
+
+    # -- Runner interface: preprocess ----------------------------------------
+
+    def preprocess(
+        self,
+        input_ids: torch.Tensor,
+        input_embeds: torch.Tensor | None,
+        **info_dict: Any,
+    ) -> tuple[torch.Tensor, torch.Tensor, dict[str, Any]]:
+        """Per-step preprocess hook for PersonaPlex stage 0.
+
+        vLLM-Omni calls this once per request per forward step, before
+        ``forward()``. Its return value is a ``(input_ids, input_embeds,
+        update_dict)`` triple; ``update_dict`` is merged back into the
+        per-request entry of ``runtime_additional_information`` for the
+        NEXT step. That's how we get data from preprocess→forward without
+        mutating shared state.
+
+        **What we do here (Phase 1):**
+
+        1. Make sure ``input_embeds`` is non-None (fill with zeros from
+           :meth:`embed_input_ids` if the runner only handed us ``input_ids``).
+        2. If the caller supplied a pre-encoded ``user_audio_codes_frame``
+           inside ``additional_information``, pass it straight through into
+           ``update_dict`` — the cheapest path, useful when an upstream
+           audio capture loop has already called
+           ``_moshi.iter_user_audio_codes`` and just wants to feed LMGen.
+        3. If the caller instead supplied a raw ``user_audio_waveform``
+           (a 1-D float tensor of ~1920 samples per step), lazily build the
+           streaming Mimi encoder, run
+           :func:`_moshi.iter_user_audio_codes` to encode it, and put the
+           first emitted column into ``update_dict["user_audio_codes_frame"]``.
+        4. Otherwise leave ``update_dict`` empty; :meth:`forward` will
+           default to NVIDIA's ``SILENCE_TOKENS`` pattern via
+           ``get_silence_user_codes``.
+
+        **Request-boundary reset:** if ``info_dict`` carries a
+        ``reset_stream=True`` sentinel (set by the caller on the first
+        step of a new turn), we reset the user-encoder streaming state.
+        LMGen's own reset is handled in :meth:`forward` so the two
+        streaming modules stay in lockstep even if this preprocess call
+        is skipped.
+
+        Args:
+            input_ids: Runner-supplied ``[span_len]`` long tensor. Unused
+                by PersonaPlex, passed through unchanged.
+            input_embeds: Optional ``[span_len, d]`` float tensor. Filled
+                in from :meth:`embed_input_ids` if None.
+            **info_dict: Per-request metadata from
+                ``runtime_additional_information[i]``. May contain an
+                ``additional_information`` sub-dict from the original
+                ``OmniTokensPrompt``.
+
+        Returns:
+            ``(input_ids, input_embeds, update_dict)``. ``update_dict``
+            contains keys that forward() will pick up:
+
+            * ``"user_audio_codes_frame"`` — ``[1, 8, 1]`` long tensor of
+              per-frame user codes (present iff we had audio to encode).
+            * ``"preprocess_reset_done"`` — bool flag, indicates the
+              encoder was reset this step.
+        """
+        # --- Ensure input_embeds is non-None ---
+        if input_embeds is None:
+            input_embeds = self.embed_input_ids(input_ids)
+
+        update_dict: dict[str, Any] = {}
+
+        # Unwrap nested ``additional_information`` the way Fish Speech does,
+        # so callers can put per-step knobs either at the top of info_dict
+        # or nested inside additional_information.
+        extra = info_dict.get("additional_information")
+        if isinstance(extra, dict):
+            merged: dict[str, Any] = {k: v for k, v in info_dict.items() if k != "additional_information"}
+            for k, v in extra.items():
+                merged.setdefault(k, v)
+            info_dict = merged
+
+        # --- Request-boundary reset on the user-audio encoder ---
+        if bool(info_dict.get("reset_stream", False)):
+            self._reset_user_encoder_for_new_request()
+            update_dict["preprocess_reset_done"] = True
+
+        # --- Case 1: pre-encoded codes handed to us directly ---
+        pre_encoded = info_dict.get("user_audio_codes_frame")
+        if pre_encoded is not None:
+            if not isinstance(pre_encoded, torch.Tensor):
+                pre_encoded = torch.as_tensor(pre_encoded)
+            pre_encoded = pre_encoded.to(dtype=torch.long)
+            # Normalize to ``[1, 8, 1]`` if caller gave us ``[8]`` or ``[8, 1]``.
+            if pre_encoded.ndim == 1:
+                pre_encoded = pre_encoded.view(1, -1, 1)
+            elif pre_encoded.ndim == 2:
+                pre_encoded = pre_encoded.unsqueeze(0)
+            update_dict["user_audio_codes_frame"] = pre_encoded
+            return input_ids, input_embeds, update_dict
+
+        # --- Case 2: raw waveform — lazily build encoder and encode ---
+        raw_wav = info_dict.get("user_audio_waveform")
+        if raw_wav is not None:
+            try:
+                self._ensure_user_mimi_encoder()
+                if not self._user_encoder_streaming_active:
+                    self._reset_user_encoder_for_new_request()
+                wav_tensor = raw_wav
+                if not isinstance(wav_tensor, torch.Tensor):
+                    wav_tensor = torch.as_tensor(wav_tensor)
+                wav_tensor = wav_tensor.to(dtype=torch.float32)
+                if wav_tensor.ndim == 1:
+                    wav_tensor = wav_tensor.unsqueeze(0)  # (1, T)
+
+                from ._moshi import iter_user_audio_codes
+
+                # Take only the first emitted column; callers drive one
+                # frame at a time so there should be exactly one.
+                code_iter = iter_user_audio_codes(
+                    self._user_mimi_encoder, wav_tensor,
+                )
+                first_frame = next(code_iter, None)
+                if first_frame is not None:
+                    update_dict["user_audio_codes_frame"] = first_frame.to(
+                        dtype=torch.long,
+                    )
+                else:
+                    logger.debug(
+                        "PersonaPlexUnified.preprocess: no frame emitted from "
+                        "iter_user_audio_codes (waveform shape=%s).",
+                        tuple(wav_tensor.shape),
+                    )
+            except Exception as e:  # pragma: no cover — runtime guard
+                logger.warning(
+                    "PersonaPlexUnified.preprocess: user-audio encode failed "
+                    "(%s); falling back to SILENCE_TOKENS for this frame.",
+                    e,
+                )
+
+        # --- Case 3: nothing — forward() will use SILENCE_TOKENS ---
+        return input_ids, input_embeds, update_dict
 
     def forward(
         self,

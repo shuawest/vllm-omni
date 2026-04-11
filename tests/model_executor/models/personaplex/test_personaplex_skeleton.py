@@ -320,3 +320,136 @@ def test_mimi_decoder_missing_codec_file_raises_clear_error(tmp_path):
     model = PersonaPlexMimiDecoder(vllm_config=vllm_config)
     with pytest.raises(FileNotFoundError, match="tokenizer-"):
         model._ensure_codec_loaded()
+
+
+# ---------------------------------------------------------------------------
+# Unified stage: preprocess() wiring — runs without touching LMModel weights
+# ---------------------------------------------------------------------------
+
+
+def _make_personaplex_unified_skeleton():
+    """Build a PersonaPlexUnified instance with zero weights loaded.
+
+    These tests exercise ``preprocess()`` only — they never call
+    ``_ensure_lm_model_loaded`` or ``_ensure_user_mimi_encoder``, both of
+    which require the real NVIDIA moshi package.
+    """
+    from vllm_omni.model_executor.models.personaplex.configuration_personaplex import (
+        PersonaPlexConfig,
+    )
+    from vllm_omni.model_executor.models.personaplex.personaplex_unified import (
+        PersonaPlexUnifiedForConditionalGeneration,
+    )
+
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            model="/tmp/nonexistent_model_dir",
+            hf_config=PersonaPlexConfig(),
+        ),
+        device_config=SimpleNamespace(device=torch.device("cpu")),
+    )
+    return PersonaPlexUnifiedForConditionalGeneration(vllm_config=vllm_config)
+
+
+def test_preprocess_returns_triple_with_embeds_and_empty_update():
+    """Case 3: no user audio at all → passthrough + empty update_dict."""
+    model = _make_personaplex_unified_skeleton()
+
+    input_ids = torch.tensor([5, 6, 7], dtype=torch.long)
+    out = model.preprocess(input_ids, None)
+    assert isinstance(out, tuple) and len(out) == 3
+    ids_out, embeds_out, update = out
+    assert ids_out is input_ids
+    # embed_input_ids returns [span_len, 1] float32 zeros.
+    assert embeds_out.shape == (3, 1)
+    assert embeds_out.dtype == torch.float32
+    assert torch.all(embeds_out == 0)
+    assert update == {}
+
+
+def test_preprocess_passes_through_pre_encoded_codes():
+    """Case 1: caller supplies ``user_audio_codes_frame`` directly.
+
+    The returned ``update_dict`` should contain the same codes, normalized
+    to ``[1, 8, 1]`` long tensor shape.
+    """
+    model = _make_personaplex_unified_skeleton()
+
+    codes_flat = torch.tensor([10, 20, 30, 40, 50, 60, 70, 80], dtype=torch.long)
+    input_ids = torch.tensor([1], dtype=torch.long)
+    _, _, update = model.preprocess(
+        input_ids, None,
+        additional_information={"user_audio_codes_frame": codes_flat},
+    )
+    assert "user_audio_codes_frame" in update
+    out_codes = update["user_audio_codes_frame"]
+    assert out_codes.shape == (1, 8, 1)
+    assert out_codes.dtype == torch.long
+    # Flatten and compare; shape ordering must be stable.
+    assert out_codes.reshape(-1).tolist() == codes_flat.tolist()
+
+
+def test_preprocess_accepts_codes_in_existing_shapes():
+    """Case 1b: a caller already handing us ``[1, 8, 1]`` shape should
+    round-trip unchanged (no double-wrapping).
+    """
+    model = _make_personaplex_unified_skeleton()
+
+    codes_bqf = torch.arange(8, dtype=torch.long).view(1, 8, 1)
+    input_ids = torch.tensor([0], dtype=torch.long)
+    _, _, update = model.preprocess(
+        input_ids, None,
+        additional_information={"user_audio_codes_frame": codes_bqf},
+    )
+    out = update["user_audio_codes_frame"]
+    assert out.shape == (1, 8, 1)
+    assert torch.equal(out, codes_bqf)
+
+
+def test_preprocess_flat_info_dict_not_nested():
+    """The caller is allowed to put ``user_audio_codes_frame`` at the top of
+    info_dict (instead of nested inside ``additional_information``)."""
+    model = _make_personaplex_unified_skeleton()
+
+    codes = torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8]], dtype=torch.long)
+    input_ids = torch.tensor([0], dtype=torch.long)
+    _, _, update = model.preprocess(
+        input_ids, None,
+        user_audio_codes_frame=codes,
+    )
+    assert update["user_audio_codes_frame"].shape == (1, 8, 1)
+
+
+def test_preprocess_reset_stream_sentinel_is_honored():
+    """A ``reset_stream=True`` flag in info_dict should surface in the
+    update_dict as ``preprocess_reset_done``. (Actual encoder reset is
+    a no-op here because the encoder is lazy and not built.)"""
+    model = _make_personaplex_unified_skeleton()
+
+    _, _, update = model.preprocess(
+        torch.tensor([0], dtype=torch.long), None,
+        reset_stream=True,
+    )
+    assert update.get("preprocess_reset_done") is True
+
+
+def test_preprocess_raw_waveform_without_moshi_is_swallowed():
+    """Case 2 without moshi installed: caller hands us a raw waveform but
+    we have no encoder; the encode attempt should fail *gracefully*, log a
+    warning, and return an empty update_dict so forward() falls back to
+    SILENCE_TOKENS.
+
+    This verifies the exception-swallowing guard inside preprocess that
+    keeps a single bad frame from taking down the whole request.
+    """
+    model = _make_personaplex_unified_skeleton()
+
+    fake_wav = torch.zeros(1920, dtype=torch.float32)
+    input_ids = torch.tensor([0], dtype=torch.long)
+    _, _, update = model.preprocess(
+        input_ids, None,
+        additional_information={"user_audio_waveform": fake_wav},
+    )
+    # The encoder load fails (no weights in /tmp/nonexistent_model_dir),
+    # but preprocess swallows the exception and returns an empty update.
+    assert "user_audio_codes_frame" not in update
