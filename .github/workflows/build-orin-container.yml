@@ -142,14 +142,21 @@ jobs:
 
       - name: Image summary
         if: steps.push_flag.outputs.push == 'true'
+        env:
+          IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
+          IMAGE_LATEST: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
         run: |
-          echo "## Pushed Orin image" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
-          echo '${{ steps.meta.outputs.tags }}' >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "Pull on orinw with:" >> "$GITHUB_STEP_SUMMARY"
-          echo '```bash' >> "$GITHUB_STEP_SUMMARY"
-          echo "docker pull ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest" >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          # shellcheck disable=SC2129 — grouped redirect would require
+          # escaping the heredoc-style interpolation of IMAGE_TAGS below.
+          {
+            echo "## Pushed Orin image"
+            echo ""
+            echo '```'
+            echo "${IMAGE_TAGS}"
+            echo '```'
+            echo ""
+            echo "Pull on orinw with:"
+            echo '```bash'
+            echo "docker pull ${IMAGE_LATEST}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
