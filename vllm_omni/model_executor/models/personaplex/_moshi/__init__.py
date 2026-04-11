@@ -365,10 +365,31 @@ def build_lm_model(
 
         # Materialize the remaining meta tensors (embeddings, norms,
         # output heads, non-quantized Linears like text_linear and
-        # linears.*) as empty buffers on the real device. This does NOT
-        # touch Int4Linear.packed / scale or SMHA._in_proj_packed
-        # because they are already real buffers on ``device``.
-        model.to_empty(device=device)
+        # linears.*) as empty buffers on the real device.
+        #
+        # We deliberately **do not** use ``nn.Module.to_empty(device=device)``
+        # here. Despite its name, the stock implementation calls
+        # ``_apply(lambda t: torch.empty_like(t, device=device))`` on
+        # *every* parameter and buffer — including the ``Int4Linear.packed``
+        # / ``Int4Linear.scale`` and ``SMHA._in_proj_packed`` buffers we
+        # just allocated a moment ago. That temporarily doubles every
+        # already-materialized int4 buffer, which on the Orin Nano 8 GB
+        # budget trips OOM inside the ``to_empty`` walk before the
+        # stream loader ever runs. Instead, walk the module tree
+        # manually and only replace entries whose device is still
+        # ``meta``.
+        for _mod_name, _mod in model.named_modules():
+            for _p_name, _p in list(_mod._parameters.items()):
+                if _p is None or _p.device.type != "meta":
+                    continue
+                _mod._parameters[_p_name] = torch.nn.Parameter(
+                    torch.empty_like(_p, device=device),
+                    requires_grad=_p.requires_grad,
+                )
+            for _b_name, _b in list(_mod._buffers.items()):
+                if _b is None or _b.device.type != "meta":
+                    continue
+                _mod._buffers[_b_name] = torch.empty_like(_b, device=device)
 
         # Match moshi's ``get_moshi_lm`` convention: cast every float /
         # complex tensor to ``dtype``. This is necessary because LMModel
