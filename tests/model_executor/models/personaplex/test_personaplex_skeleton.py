@@ -235,12 +235,13 @@ def test_unified2mimi_flattens_codebook_major(monkeypatch):
 
     inputs = sip.unified2mimi(stage_list=[], engine_input_source=[0])
     assert len(inputs) == 1
-    flat = inputs[0].prompt_token_ids
+    # OmniTokensPrompt is a TypedDict, so access via [] not attribute.
+    flat = inputs[0]["prompt_token_ids"]
     # Codebook-major flatten of [Q=8, T=3] should be cb0_t0..cb0_t2, cb1_t0..
     expected = [10, 11, 12, 20, 21, 22, 30, 31, 32, 40, 41, 42,
                 50, 51, 52, 60, 61, 62, 70, 71, 72, 80, 81, 82]
     assert flat == expected
-    assert inputs[0].additional_information == {"num_codebooks": 8, "num_frames": 3}
+    assert inputs[0]["additional_information"] == {"num_codebooks": 8, "num_frames": 3}
 
 
 def test_unified2mimi_slices_dual_stream_to_moshi_half(monkeypatch):
@@ -260,10 +261,11 @@ def test_unified2mimi_slices_dual_stream_to_moshi_half(monkeypatch):
 
     inputs = sip.unified2mimi(stage_list=[], engine_input_source=[0])
     assert len(inputs) == 1
-    flat = inputs[0].prompt_token_ids
+    # OmniTokensPrompt is a TypedDict.
+    flat = inputs[0]["prompt_token_ids"]
     # Should NOT contain any -1 (the user-half rows).
     assert -1 not in flat
-    assert inputs[0].additional_information == {"num_codebooks": 8, "num_frames": 2}
+    assert inputs[0]["additional_information"] == {"num_codebooks": 8, "num_frames": 2}
 
 
 def test_unified2mimi_skips_unfinished_requests(monkeypatch):
