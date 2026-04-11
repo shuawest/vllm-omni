@@ -372,6 +372,24 @@ def build_lm_model(
         # because they are already real buffers on ``device``.
         model.to_empty(device=device)
 
+        # Match moshi's ``get_moshi_lm`` convention: cast every float /
+        # complex tensor to ``dtype``. This is necessary because LMModel
+        # constructs ``text_linear`` and ``out_norm`` via
+        # ``torch.nn.Linear(...)`` / ``create_norm_fn(...)`` *without*
+        # forwarding the ``dtype`` kwarg, so after the meta-init above
+        # they still live at ``torch.get_default_dtype()`` (typically
+        # float32). Without this cast, ``text_linear(transformer_out)``
+        # raises ``expected m1 and m2 to have the same dtype`` as soon
+        # as the text head runs.
+        #
+        # ``Tensor.to(dtype=...)`` only touches floating / complex
+        # tensors, so the Int4Linear ``packed`` uint8 buffers and the
+        # SMHA ``_in_proj_packed`` buffers are left alone. The fp16
+        # scale buffers are converted to bf16, but the dequant math
+        # already casts through ``scale.to(dequant_dtype)`` so the
+        # result is identical modulo a negligible round-trip.
+        model.to(dtype=dtype)
+
         # Stream-load the int4 checkpoint. ``strict_kept=False`` because
         # the LMModel state_dict contains a few extra buffers (rotary
         # caches, etc.) that don't roundtrip through the checkpoint.
