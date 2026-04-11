@@ -358,8 +358,10 @@ def _int4_smha_init_streaming_state(self, batch_size: int):
     We read those from the packed buffer + the recorded compute dtype
     instead. The rest of the init logic is identical to the parent.
     """
-    from moshi.modules.transformer import _MHAState  # local import
-    from moshi.modules.kv_cache import RingKVCache  # local import
+    # Both _MHAState and RingKVCache live in moshi.modules.transformer
+    # in the PersonaPlex fork. Local import keeps this module importable
+    # in CPU-only test envs without moshi installed.
+    from moshi.modules.transformer import RingKVCache, _MHAState
 
     if self.context is None:
         if self.weights_per_step:
