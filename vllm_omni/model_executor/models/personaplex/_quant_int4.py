@@ -294,129 +294,119 @@ def swap_linears_to_int4(
 #
 # Class promotion (``m.__class__ = Int4StreamingMHA``) is the standard
 # Python idiom for "promote this instance to a subclass without
-# touching its data layout". It's safe here because the subclass adds
-# only buffers + a property + a method override — nothing that
-# changes ``__slots__`` or instance dict shape.
+# touching its data layout". The hard constraint Python enforces
+# (``object layout differs``) is that the new class must have the
+# *same C-level layout* as the old class — same ``__basicsize__``,
+# same ``__itemsize__``, no extra ``__slots__``. The simplest way to
+# guarantee this is to make the int4 subclass derive from
+# ``StreamingMultiheadAttention`` only (not from a separate mixin
+# whose own ``object`` ancestor would change layout) and inject the
+# overrides into its class dict at construction time.
 
 
-class _Int4StreamingMHA:
-    """Mixin holding the int4 packed in_proj_weight + dequant property.
+# -- Free functions used as the int4 subclass's method overrides ------------
+#
+# These are module-level so they have a stable identity (useful for
+# debugging / coverage) and so the subclass cache below can keep them
+# uniformly across all base classes. They're written to be called as
+# bound methods on the int4-promoted SMHA instance.
 
-    This class is *not* used directly. ``swap_smha_to_int4`` builds a
-    new dynamic subclass of ``StreamingMultiheadAttention`` (the moshi
-    class) that inherits from this mixin and uses it to override
-    ``in_proj_weight`` access. We have to delay the subclass creation
-    until import time of the moshi module so that ``Int4StreamingMHA``
-    is a real subclass of the moshi class — that way ``isinstance``
-    checks elsewhere in moshi keep returning True.
+
+def _int4_smha_in_proj_weight(self) -> torch.Tensor:
+    """Dequantize the packed in_proj weight to ``[out, in]`` bf16.
+
+    Installed as a ``@property`` on the dynamic int4 subclass. Called
+    once per ``F.linear`` / ``multi_linear`` invocation. The dequant
+    cost dominates the depformer self-attention forward (the depformer
+    calls this 16× per audio frame because of ``weights_per_step``),
+    so this is the obvious place to drop a fused Triton kernel later.
     """
+    packed = self._in_proj_packed
+    scale = self._in_proj_scale
+    out_f = self._in_proj_out_features
+    in_padded = self._in_proj_in_padded
+    n_groups = self._in_proj_n_groups
+    group = self._in_proj_group_size
+    dequant_dtype = self._in_proj_dequant_dtype
 
-    # Filled in by ``swap_smha_to_int4`` before any forward call.
-    _in_proj_packed: torch.Tensor
-    _in_proj_scale: torch.Tensor
-    _in_proj_in_features: int
-    _in_proj_out_features: int
-    _in_proj_group_size: int
-    _in_proj_in_padded: int
-    _in_proj_n_groups: int
-    _in_proj_dequant_dtype: torch.dtype
+    lo = packed & 0x0F
+    hi = (packed >> 4) & 0x0F
+    unp = torch.empty(
+        (out_f, in_padded),
+        dtype=torch.int8,
+        device=packed.device,
+    )
+    unp[:, 0::2] = lo.to(torch.int8)
+    unp[:, 1::2] = hi.to(torch.int8)
+    q = unp.to(dequant_dtype) - 8.0
+    in_padded_group = n_groups * group
+    if in_padded_group != in_padded:
+        pad = in_padded_group - in_padded
+        q = torch.nn.functional.pad(q, (0, pad))
+    q = q.reshape(out_f, n_groups, group)
+    w = q * scale.to(dequant_dtype).unsqueeze(-1)
+    w = w.reshape(out_f, in_padded_group)
+    return w[:, : self._in_proj_in_features]
 
-    @property
-    def in_proj_weight(self) -> torch.Tensor:  # type: ignore[override]
-        """Dequantize the packed in_proj weight to ``[out, in]`` bf16.
 
-        Called once per ``F.linear`` / ``multi_linear`` invocation. The
-        dequant cost dominates the depformer self-attention forward (the
-        depformer calls this 16× per audio frame because of
-        ``weights_per_step``), so this is the obvious place to drop a
-        fused Triton kernel later.
-        """
-        packed = self._in_proj_packed
-        scale = self._in_proj_scale
-        out_f = self._in_proj_out_features
-        in_padded = self._in_proj_in_padded
-        n_groups = self._in_proj_n_groups
-        group = self._in_proj_group_size
-        dequant_dtype = self._in_proj_dequant_dtype
+def _int4_smha_init_streaming_state(self, batch_size: int):
+    """Override to avoid dequantizing in_proj_weight just to read device/dtype.
 
-        lo = packed & 0x0F
-        hi = (packed >> 4) & 0x0F
-        unp = torch.empty(
-            (out_f, in_padded),
-            dtype=torch.int8,
-            device=packed.device,
-        )
-        unp[:, 0::2] = lo.to(torch.int8)
-        unp[:, 1::2] = hi.to(torch.int8)
-        q = unp.to(dequant_dtype) - 8.0
-        # Pad q up to the group boundary if needed (group=128 + standard
-        # PersonaPlex shapes always divide evenly, but be defensive).
-        in_padded_group = n_groups * group
-        if in_padded_group != in_padded:
-            pad = in_padded_group - in_padded
-            q = torch.nn.functional.pad(q, (0, pad))
-        q = q.reshape(out_f, n_groups, group)
-        w = q * scale.to(dequant_dtype).unsqueeze(-1)
-        w = w.reshape(out_f, in_padded_group)
-        return w[:, : self._in_proj_in_features]
+    moshi's stock implementation does ``device =
+    self.in_proj_weight.device`` and ``dtype = self.in_proj_weight.dtype``,
+    which would trigger a full dequant on every streaming-state init.
+    We read those from the packed buffer + the recorded compute dtype
+    instead. The rest of the init logic is identical to the parent.
+    """
+    from moshi.modules.transformer import _MHAState  # local import
+    from moshi.modules.kv_cache import RingKVCache  # local import
 
-    def _init_streaming_state(self, batch_size: int):
-        """Override to avoid dequantizing in_proj_weight just to read device/dtype.
-
-        moshi's stock implementation does ``device =
-        self.in_proj_weight.device`` and ``dtype = self.in_proj_weight.dtype``,
-        which would trigger a full dequant on every streaming-state
-        init. We read those from the packed buffer + the recorded
-        compute dtype instead. The rest of the init logic is identical
-        to the parent, so we just delegate after stashing the safe
-        properties.
-        """
-        # Re-implement the parent's logic without touching in_proj_weight.
-        from moshi.modules.transformer import _MHAState  # local import
-        from moshi.modules.kv_cache import RingKVCache  # local import
-
-        if self.context is None:
-            if self.weights_per_step:
-                capacity = self.weights_per_step
-            else:
-                raise RuntimeError(
-                    "Cannot create a streaming KVCache without a context to estimate capacity."
-                )
+    if self.context is None:
+        if self.weights_per_step:
+            capacity = self.weights_per_step
         else:
-            capacity = self.context
-        device = self._in_proj_packed.device
-        dtype = self._in_proj_dequant_dtype
-        dim_per_head = self.embed_dim // self.num_heads
-        kv_cache = RingKVCache(
-            batch_size, self.num_heads, dim_per_head, capacity, device, dtype
-        )
-        return _MHAState(
-            kv_cache,
-            offset=torch.zeros(1, device=device, dtype=torch.long),
-            offset_cpu=0,
-        )
+            raise RuntimeError(
+                "Cannot create a streaming KVCache without a context to estimate capacity."
+            )
+    else:
+        capacity = self.context
+    device = self._in_proj_packed.device
+    dtype = self._in_proj_dequant_dtype
+    dim_per_head = self.embed_dim // self.num_heads
+    kv_cache = RingKVCache(
+        batch_size, self.num_heads, dim_per_head, capacity, device, dtype
+    )
+    return _MHAState(
+        kv_cache,
+        offset=torch.zeros(1, device=device, dtype=torch.long),
+        offset_cpu=0,
+    )
 
 
-# Cache for the dynamic subclass so we only build it once per process.
+# Cache for the dynamic subclass so we only build it once per (base_cls).
 _int4_smha_cls_cache: dict[type, type] = {}
 
 
 def _get_int4_smha_subclass(base_cls: type) -> type:
-    """Build (or fetch from cache) ``Int4StreamingMHA(base_cls, _Int4StreamingMHA)``.
+    """Build (or fetch from cache) a layout-compatible int4 subclass.
 
-    The dynamic-subclass dance is needed because we want a real subclass
-    of moshi's actual class (so ``isinstance(m,
-    StreamingMultiheadAttention)`` keeps working) and we don't want to
-    import moshi at module-import time of this file (it has to stay
-    importable in CPU-only test envs without moshi installed).
+    The new class is ``type(f"Int4{base_cls.__name__}", (base_cls,), {...})``
+    — derived from ``base_cls`` only, so its C-level layout matches
+    ``base_cls`` exactly and ``instance.__class__ = int4_cls`` is legal.
+    The overrides are injected as a class dict.
     """
     cached = _int4_smha_cls_cache.get(base_cls)
     if cached is not None:
         return cached
+    cls_dict = {
+        "__module__": __name__,
+        "in_proj_weight": property(_int4_smha_in_proj_weight),
+        "_init_streaming_state": _int4_smha_init_streaming_state,
+    }
     new_cls = type(
         f"Int4{base_cls.__name__}",
-        (_Int4StreamingMHA, base_cls),
-        {"__module__": __name__},
+        (base_cls,),
+        cls_dict,
     )
     _int4_smha_cls_cache[base_cls] = new_cls
     return new_cls
