@@ -55,6 +55,7 @@ The output file is ~4.0 GB. The script also prints a per-category size
 summary and the end-to-end max-absolute dequant error so quality
 regressions surface immediately.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -67,7 +68,6 @@ from pathlib import Path
 import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
-
 
 # -- Quant config -------------------------------------------------------------
 
@@ -152,8 +152,8 @@ def _pack_int4_rows(weight_fp: torch.Tensor, group: int = GROUP_SIZE):
 
     # Per-(row, group) max-abs for symmetric scale.
     w_grouped = w.reshape(out_f, n_groups, group)
-    absmax = w_grouped.abs().amax(dim=-1)                # [out, n_groups]
-    scale = (absmax / 7.0).clamp_min(1e-8)               # avoid zero-scale
+    absmax = w_grouped.abs().amax(dim=-1)  # [out, n_groups]
+    scale = (absmax / 7.0).clamp_min(1e-8)  # avoid zero-scale
     # Quantize.
     q = torch.round(w_grouped / scale.unsqueeze(-1)).clamp(-8, 7).to(torch.int8)
     # Shift to unsigned [0, 15].
@@ -164,7 +164,7 @@ def _pack_int4_rows(weight_fp: torch.Tensor, group: int = GROUP_SIZE):
         q_u8 = torch.nn.functional.pad(q_u8, (0, 1))  # shouldn't happen w/ group=128
     lo = q_u8[:, 0::2]
     hi = q_u8[:, 1::2]
-    packed = (lo | (hi << 4)).contiguous()             # uint8 [out, in_f_padded/2]
+    packed = (lo | (hi << 4)).contiguous()  # uint8 [out, in_f_padded/2]
 
     return packed, scale.to(torch.float16)
 
@@ -226,15 +226,9 @@ def quantize_file(in_path: Path, out_path: Path, *, verbose: bool = True) -> dic
 
                 out_tensors[f"{key}.q"] = packed
                 out_tensors[f"{key}.scale"] = scale
-                out_tensors[f"{key}.inf"] = torch.tensor(
-                    [t.shape[1], t.shape[0]], dtype=torch.int32
-                )
+                out_tensors[f"{key}.inf"] = torch.tensor([t.shape[1], t.shape[0]], dtype=torch.int32)
                 packed_keys.append(key)
-                bytes_out_quant += (
-                    packed.numel() * packed.element_size()
-                    + scale.numel() * scale.element_size()
-                    + 8
-                )
+                bytes_out_quant += packed.numel() * packed.element_size() + scale.numel() * scale.element_size() + 8
             else:
                 out_tensors[key] = t.contiguous()
                 kept_keys.append(key)
@@ -243,8 +237,7 @@ def quantize_file(in_path: Path, out_path: Path, *, verbose: bool = True) -> dic
             if verbose and (i % 50 == 0 or i == n - 1):
                 pct = 100.0 * (i + 1) / n
                 print(
-                    f"  [{i+1:4d}/{n}] ({pct:5.1f}%) {key:60s}  "
-                    f"quant={len(packed_keys)} kept={len(kept_keys)}",
+                    f"  [{i + 1:4d}/{n}] ({pct:5.1f}%) {key:60s}  quant={len(packed_keys)} kept={len(kept_keys)}",
                     flush=True,
                 )
 

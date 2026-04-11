@@ -27,7 +27,7 @@ whole run completes in seconds rather than minutes.
 the real vllm-omni infrastructure against our model classes, so
 things likely to surface:
 
-1. Scheduler mis-match between PersonaPlex's "one token per step"
+1. Scheduler mismatch between PersonaPlex's "one token per step"
    contract and vLLM's expectation that token IDs from ``sample()``
    are real text tokens.
 2. ``unified2mimi`` receiving stage-0 output in an unexpected
@@ -105,6 +105,7 @@ def _summarize_output(ro) -> str:
             for k, v in mm.items():
                 try:
                     import torch as _torch
+
                     if isinstance(v, _torch.Tensor):
                         parts.append(f"{k}.shape={tuple(v.shape)} dtype={v.dtype}")
                     elif isinstance(v, list):
@@ -134,9 +135,8 @@ def main() -> int:
     t0 = time.time()
     try:
         import vllm_omni.model_executor.models.personaplex  # noqa: F401
-        from vllm.sampling_params import SamplingParams
-
         from vllm_omni.entrypoints.omni import Omni
+
         print(f"[1] imports in {time.time() - t0:.2f}s")
     except Exception as e:
         print(f"[1] FAILED to import: {e!r}")
@@ -153,8 +153,7 @@ def main() -> int:
             stage_init_timeout=600,
             init_timeout=600,
         )
-        print(f"[2] Omni booted in {time.time() - t0:.1f}s  "
-              f"num_stages={omni.num_stages}")
+        print(f"[2] Omni booted in {time.time() - t0:.1f}s  num_stages={omni.num_stages}")
     except Exception as e:
         print(f"\n[2] Omni boot FAILED after {time.time() - t0:.1f}s")
         print(f"    error: {type(e).__name__}: {e}")
@@ -174,14 +173,11 @@ def main() -> int:
         sampling_params_list = list(omni.resolve_sampling_params_list(None))
         stage0_sp = sampling_params_list[0]
         if hasattr(stage0_sp, "max_tokens"):
-            print(f"    stage-0 default max_tokens={stage0_sp.max_tokens}; "
-                  f"overriding to {N_FRAMES_SMOKE}")
+            print(f"    stage-0 default max_tokens={stage0_sp.max_tokens}; overriding to {N_FRAMES_SMOKE}")
             stage0_sp.max_tokens = N_FRAMES_SMOKE
         # Keep stage-1 defaults.
         for i, sp in enumerate(sampling_params_list):
-            print(f"    stage[{i}] sampling params: "
-                  f"{type(sp).__name__}(max_tokens="
-                  f"{getattr(sp, 'max_tokens', '?')})")
+            print(f"    stage[{i}] sampling params: {type(sp).__name__}(max_tokens={getattr(sp, 'max_tokens', '?')})")
     except Exception as e:
         print(f"    [warn] could not pre-resolve sampling params: {e!r}")
         sampling_params_list = None
@@ -198,8 +194,7 @@ def main() -> int:
             use_tqdm=False,
         )
         elapsed = time.time() - t0
-        print(f"    generate() returned {len(outputs)} outputs "
-              f"in {elapsed:.1f}s")
+        print(f"    generate() returned {len(outputs)} outputs in {elapsed:.1f}s")
     except Exception as e:
         elapsed = time.time() - t0
         print(f"\n[4] generate() FAILED after {elapsed:.1f}s")
@@ -228,6 +223,7 @@ def main() -> int:
             mm = getattr(o0, "multimodal_output", None) if o0 is not None else None
             if isinstance(mm, dict):
                 import torch as _torch
+
                 audio = mm.get("audio")
                 sr = mm.get("sr")
                 # ``audio`` may be a single tensor (single-shot stage 1),
@@ -260,8 +256,10 @@ def main() -> int:
                         wf.setframerate(sr_val)
                         wf.writeframes(struct.pack(f"<{len(pcm)}h", *pcm.tolist()))
                     dur_s = wav_tensor.shape[-1] / sr_val
-                    print(f"        saved {out_path}  samples={wav_tensor.shape[-1]}  "
-                          f"sr={sr_val}  dur={dur_s:.3f}s  peak={peak:.4f}")
+                    print(
+                        f"        saved {out_path}  samples={wav_tensor.shape[-1]}  "
+                        f"sr={sr_val}  dur={dur_s:.3f}s  peak={peak:.4f}"
+                    )
                     saved_wav_paths.append(str(out_path))
                 else:
                     print("        [warn] no audio tensor in multimodal_output")
@@ -277,8 +275,7 @@ def main() -> int:
 
     print()
     print("=" * 70)
-    print("OK — end-to-end generate() path green "
-          f"({N_FRAMES_SMOKE} frames in {elapsed:.1f}s).")
+    print(f"OK — end-to-end generate() path green ({N_FRAMES_SMOKE} frames in {elapsed:.1f}s).")
     if saved_wav_paths:
         print("Saved waveform(s):")
         for p in saved_wav_paths:

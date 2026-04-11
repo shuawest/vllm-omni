@@ -76,8 +76,8 @@ def main() -> int:
     try:
         import vllm_omni.model_executor.models.personaplex  # noqa: F401
         from vllm_omni.entrypoints.omni import Omni
-        print(f"[1] Omni + PersonaPlex package imported in "
-              f"{time.time() - t0:.2f}s")
+
+        print(f"[1] Omni + PersonaPlex package imported in {time.time() - t0:.2f}s")
     except Exception as e:
         print(f"[1] FAILED to import Omni or PersonaPlex: {e!r}")
         traceback.print_exc()
@@ -86,9 +86,9 @@ def main() -> int:
     # Sanity check: the model_type should now resolve via AutoConfig.
     try:
         from transformers import AutoConfig
+
         hf_cfg = AutoConfig.from_pretrained(model_path, trust_remote_code=False)
-        print(f"    AutoConfig.from_pretrained → "
-              f"{type(hf_cfg).__name__}(model_type={hf_cfg.model_type!r})")
+        print(f"    AutoConfig.from_pretrained → {type(hf_cfg).__name__}(model_type={hf_cfg.model_type!r})")
     except Exception as e:
         print(f"    [warn] AutoConfig.from_pretrained still fails: {e!r}")
 
@@ -102,8 +102,7 @@ def main() -> int:
             stage_init_timeout=600,
             init_timeout=600,
         )
-        print(f"\n[2] Omni booted in {time.time() - t0:.1f}s  "
-              f"num_stages={omni.num_stages}")
+        print(f"\n[2] Omni booted in {time.time() - t0:.1f}s  num_stages={omni.num_stages}")
     except Exception as e:
         print(f"\n[2] Omni boot FAILED after {time.time() - t0:.1f}s")
         print(f"    error: {type(e).__name__}: {e}")
@@ -115,42 +114,50 @@ def main() -> int:
         print("-" * 70)
         msg = str(e).lower()
         if "cuda" in msg or "gpu" in msg:
-            print("   → CUDA / GPU probe. Even in CPU mode, vLLM V1 engine "
-                  "tries to initialize\n"
-                  "     a CUDA platform in worker subprocesses. Likely fix: "
-                  "force\n"
-                  "     VLLM_PLATFORM=cpu env var or patch the stage worker.")
+            print(
+                "   → CUDA / GPU probe. Even in CPU mode, vLLM V1 engine "
+                "tries to initialize\n"
+                "     a CUDA platform in worker subprocesses. Likely fix: "
+                "force\n"
+                "     VLLM_PLATFORM=cpu env var or patch the stage worker."
+            )
         elif "attention" in msg or "flash" in msg:
-            print("   → Attention backend selection. V1 engine picks a "
-                  "flash-attn kernel\n"
-                  "     that can't run on CPU. Likely fix: set\n"
-                  "     VLLM_ATTENTION_BACKEND=TORCH_SDPA or "
-                  "TRITON_ATTN_VLLM_V1.")
+            print(
+                "   → Attention backend selection. V1 engine picks a "
+                "flash-attn kernel\n"
+                "     that can't run on CPU. Likely fix: set\n"
+                "     VLLM_ATTENTION_BACKEND=TORCH_SDPA or "
+                "TRITON_ATTN_VLLM_V1."
+            )
         elif "kv" in msg and "cache" in msg:
-            print("   → Paged KV cache allocation. PersonaPlex doesn't use "
-                  "paged KV;\n"
-                  "     need to short-circuit the allocator for the unified "
-                  "stage.")
+            print(
+                "   → Paged KV cache allocation. PersonaPlex doesn't use "
+                "paged KV;\n"
+                "     need to short-circuit the allocator for the unified "
+                "stage."
+            )
         elif "model_arch" in msg or "registry" in msg:
-            print("   → Model registry lookup failed. "
-                  "PersonaPlexUnifiedForConditionalGeneration\n"
-                  "     isn't resolving from the stage_type=llm "
-                  "engine_args.model_arch value.")
+            print(
+                "   → Model registry lookup failed. "
+                "PersonaPlexUnifiedForConditionalGeneration\n"
+                "     isn't resolving from the stage_type=llm "
+                "engine_args.model_arch value."
+            )
         elif "import" in msg or "module" in msg:
-            print("   → Import resolution inside the stage worker "
-                  "subprocess. Check\n"
-                  "     that vllm_omni.model_executor.stage_input_processors."
-                  "personaplex\n"
-                  "     resolves in the subprocess PYTHONPATH.")
+            print(
+                "   → Import resolution inside the stage worker "
+                "subprocess. Check\n"
+                "     that vllm_omni.model_executor.stage_input_processors."
+                "personaplex\n"
+                "     resolves in the subprocess PYTHONPATH."
+            )
         else:
             print("   → Unclassified. Read the traceback above.")
         print("=" * 70)
         return 2
 
     print()
-    print("[3] Omni is up. Skipping generate() call in this probe — we only "
-          "wanted to\n"
-          "    validate boot. Closing.")
+    print("[3] Omni is up. Skipping generate() call in this probe — we only wanted to\n    validate boot. Closing.")
     try:
         omni.close()
         print("[4] omni.close() clean")

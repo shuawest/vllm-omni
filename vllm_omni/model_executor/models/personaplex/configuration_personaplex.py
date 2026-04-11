@@ -58,9 +58,23 @@ class PersonaPlexLMKwargs:
     # has delay 0 (aligned with the text row); the rest are delayed by 1 frame.
     delays: tuple[int, ...] = field(
         default_factory=lambda: (
-            0,                      # text
-            0, 1, 1, 1, 1, 1, 1, 1,  # moshi audio stream (8 codebooks)
-            0, 1, 1, 1, 1, 1, 1, 1,  # user audio stream  (8 codebooks)
+            0,  # text
+            0,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,  # moshi audio stream (8 codebooks)
+            0,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,  # user audio stream  (8 codebooks)
         )
     )
 
@@ -85,7 +99,7 @@ class PersonaPlexMimiKwargs:
     """
 
     sample_rate: int = 24_000
-    frame_rate: float = 12.5      # → 80 ms per frame
+    frame_rate: float = 12.5  # → 80 ms per frame
     num_codebooks_decode: int = 8
     num_codebooks_total: int = 16
     codebook_size: int = 2048
@@ -193,6 +207,7 @@ class PersonaPlexConfig(PretrainedConfig):
     # ``hf_config.lm_kwargs.dep_q`` without a dict lookup.
     def to_dict(self) -> dict:
         import dataclasses as _dc
+
         out = super().to_dict()
         lm = out.get("lm_kwargs")
         if _dc.is_dataclass(lm):
@@ -231,6 +246,7 @@ __all__ = [
 # don't raise on the second registration.
 try:  # pragma: no cover -- trivial import-time side effect
     from transformers import AutoConfig as _HFAutoConfig
+
     _HFAutoConfig.register("personaplex", PersonaPlexConfig, exist_ok=True)
 except Exception:
     # A failure here is non-fatal for unit tests that don't boot the

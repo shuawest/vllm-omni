@@ -68,7 +68,7 @@ def _find_personaplex_snapshot() -> str:
     return str(snapshots[-1])
 
 
-def _build_vllm_config(model_path: str) -> "object":
+def _build_vllm_config(model_path: str) -> object:
     """Construct a minimal ``VllmConfig`` with a real ``PersonaPlexConfig``.
 
     vLLM's ``ModelConfig.__init__`` runs a lot of validation that requires a
@@ -94,6 +94,7 @@ def _build_vllm_config(model_path: str) -> "object":
     # attributes PersonaPlex code reads. We avoid instantiating the full
     # ``ModelConfig`` (which would try to contact HF and validate tokenizers).
     import types as _types
+
     vllm_config = VllmConfig(device_config=DeviceConfig(device=torch.device("cpu")))
     vllm_config.model_config = _types.SimpleNamespace(
         model=model_path,
@@ -106,6 +107,7 @@ def _build_vllm_config(model_path: str) -> "object":
 def _make_silence_user_codes_frame():
     """Build a ``[1, 8, 1]`` long tensor of PersonaPlex silence tokens."""
     import torch
+
     SILENCE = [948, 243, 1178, 546, 1736, 1030, 1978, 2008]
     t = torch.tensor(SILENCE, dtype=torch.long).view(1, 8, 1)
     return t
@@ -114,7 +116,9 @@ def _make_silence_user_codes_frame():
 def _synth_raw_waveform_frame(sample_rate: int, frame_size: int):
     """One frame (1920 samples @ 24 kHz) of a 440 Hz tone at 0.1 amplitude."""
     import math
+
     import numpy as np
+
     t = np.arange(frame_size, dtype=np.float32) / float(sample_rate)
     signal = 0.1 * np.sin(2.0 * math.pi * 440.0 * t)
     # Shape (1, T) — iter_user_audio_codes accepts (1, T) or (C, T)
@@ -137,6 +141,7 @@ def _make_stage0_wrapper(moshi_audio_codes):
                     .multimodal_output["moshi_audio_codes"]
     """
     import types as _types
+
     request_output = _types.SimpleNamespace(
         finished=True,
         outputs=[
@@ -162,8 +167,7 @@ def main() -> int:
     # -- 1. Build config + model ------------------------------------------
     t0 = time.time()
     vllm_config = _build_vllm_config(model_path)
-    print(f"[1] VllmConfig built in {time.time() - t0:.2f}s "
-          f"(device={vllm_config.device_config.device})")
+    print(f"[1] VllmConfig built in {time.time() - t0:.2f}s (device={vllm_config.device_config.device})")
 
     from vllm_omni.model_executor.models.personaplex.personaplex_unified import (
         PersonaPlexUnifiedForConditionalGeneration,
@@ -171,10 +175,13 @@ def main() -> int:
 
     t0 = time.time()
     model = PersonaPlexUnifiedForConditionalGeneration(
-        vllm_config=vllm_config, prefix="",
+        vllm_config=vllm_config,
+        prefix="",
     )
-    print(f"[2] Model instantiated in {time.time() - t0:.2f}s "
-          f"(lm_kwargs dim={model.lm_kwargs.dim}, dep_q={model.lm_kwargs.dep_q})")
+    print(
+        f"[2] Model instantiated in {time.time() - t0:.2f}s "
+        f"(lm_kwargs dim={model.lm_kwargs.dim}, dep_q={model.lm_kwargs.dep_q})"
+    )
 
     # -- 2. Trigger lazy real-model load via forward on silence -----------
     # forward() calls _ensure_lm_model_loaded, which hits _moshi.build_lm_model
@@ -195,12 +202,12 @@ def main() -> int:
     load_elapsed = time.time() - t0
     print(f"    first forward (load+step) in {load_elapsed:.1f}s")
     _assert_omni_output(out0, expect_warmup_or_real=True)
-    print(f"    out0.multimodal_outputs['moshi_audio_codes'].shape = "
-          f"{tuple(out0.multimodal_outputs['moshi_audio_codes'].shape)}")
-    print(f"    out0.multimodal_outputs['is_warmup_frame']        = "
-          f"{out0.multimodal_outputs['is_warmup_frame']}")
-    print(f"    out0.next_token_id                                 = "
-          f"{out0.next_token_id.tolist()}")
+    print(
+        f"    out0.multimodal_outputs['moshi_audio_codes'].shape = "
+        f"{tuple(out0.multimodal_outputs['moshi_audio_codes'].shape)}"
+    )
+    print(f"    out0.multimodal_outputs['is_warmup_frame']        = {out0.multimodal_outputs['is_warmup_frame']}")
+    print(f"    out0.next_token_id                                 = {out0.next_token_id.tolist()}")
 
     # -- 3. Second forward, feeding silence via runtime_additional_information
     print("\n[4] second forward() — explicit silence via runtime_ai")
@@ -210,9 +217,11 @@ def main() -> int:
     out1 = model.forward(
         input_ids=dummy_input_ids,
         positions=positions1,
-        runtime_additional_information=[{
-            "user_audio_codes_frame": silence_codes,
-        }],
+        runtime_additional_information=[
+            {
+                "user_audio_codes_frame": silence_codes,
+            }
+        ],
     )
     print(f"    second forward in {time.time() - t0:.2f}s")
     _assert_omni_output(out1, expect_warmup_or_real=True)
@@ -229,18 +238,16 @@ def main() -> int:
 
     t0 = time.time()
     _, _, update = model.preprocess(
-        dummy_input_ids, None,
+        dummy_input_ids,
+        None,
         user_audio_waveform=wav_frame,
     )
-    print(f"    preprocess(raw_wav) in {time.time() - t0:.2f}s  "
-          f"update_keys={list(update.keys())}")
+    print(f"    preprocess(raw_wav) in {time.time() - t0:.2f}s  update_keys={list(update.keys())}")
     assert "user_audio_codes_frame" in update, (
-        "preprocess Case 2 path did not populate user_audio_codes_frame; "
-        f"got update={update!r}"
+        f"preprocess Case 2 path did not populate user_audio_codes_frame; got update={update!r}"
     )
     encoded = update["user_audio_codes_frame"]
-    print(f"    encoded codes shape = {tuple(encoded.shape)}  "
-          f"dtype={encoded.dtype}")
+    print(f"    encoded codes shape = {tuple(encoded.shape)}  dtype={encoded.dtype}")
     assert encoded.shape == (1, 8, 1), f"unexpected shape: {encoded.shape}"
     assert encoded.dtype == torch.long
 
@@ -250,9 +257,11 @@ def main() -> int:
     out2 = model.forward(
         input_ids=dummy_input_ids,
         positions=positions2,
-        runtime_additional_information=[{
-            "user_audio_codes_frame": encoded,
-        }],
+        runtime_additional_information=[
+            {
+                "user_audio_codes_frame": encoded,
+            }
+        ],
     )
     print(f"    forward with encoded codes in {time.time() - t0:.2f}s")
     _assert_omni_output(out2, expect_warmup_or_real=True)
@@ -264,9 +273,10 @@ def main() -> int:
     from vllm_omni.model_executor.stage_input_processors.personaplex import (
         unified2mimi,
     )
+
     frame_a = out1.multimodal_outputs["moshi_audio_codes"][0]  # [8]
     frame_b = out2.multimodal_outputs["moshi_audio_codes"][0]  # [8]
-    q_by_t = torch.stack([frame_a, frame_b], dim=-1)           # [8, 2]
+    q_by_t = torch.stack([frame_a, frame_b], dim=-1)  # [8, 2]
     stage_list = [_make_stage0_wrapper(q_by_t)]
 
     mimi_inputs = unified2mimi(
@@ -276,8 +286,7 @@ def main() -> int:
     assert len(mimi_inputs) == 1
     mimi_prompt = mimi_inputs[0]
     flat = mimi_prompt["prompt_token_ids"]
-    print(f"    unified2mimi emitted prompt with {len(flat)} flat tokens "
-          f"(expected 8*2=16)")
+    print(f"    unified2mimi emitted prompt with {len(flat)} flat tokens (expected 8*2=16)")
     assert len(flat) == 16
     ai = mimi_prompt["additional_information"]
     assert ai == {"num_codebooks": 8, "num_frames": 2}
@@ -285,10 +294,9 @@ def main() -> int:
 
     # -- 6. Report frame totals -------------------------------------------
     print("\n[7] forward() stats")
-    print(f"    total forwards       : 3")
+    print("    total forwards       : 3")
     print(f"    initial (load)       : {load_elapsed:.1f}s")
-    print(f"    warmup frames seen   : "
-          f"{sum(1 for o in (out0, out1, out2) if o.multimodal_outputs['is_warmup_frame'])}")
+    print(f"    warmup frames seen   : {sum(1 for o in (out0, out1, out2) if o.multimodal_outputs['is_warmup_frame'])}")
 
     print("\n" + "=" * 70)
     print("OK — live-forward path is green end-to-end.")
@@ -298,11 +306,10 @@ def main() -> int:
 
 def _assert_omni_output(out, *, expect_warmup_or_real: bool) -> None:
     import torch
+
     assert out is not None, "forward returned None"
     mm = out.multimodal_outputs
-    assert mm is not None and "moshi_audio_codes" in mm, (
-        f"forward returned no multimodal_outputs: {out}"
-    )
+    assert mm is not None and "moshi_audio_codes" in mm, f"forward returned no multimodal_outputs: {out}"
     codes = mm["moshi_audio_codes"]
     assert isinstance(codes, torch.Tensor)
     assert codes.dtype == torch.long, f"codes dtype={codes.dtype}"

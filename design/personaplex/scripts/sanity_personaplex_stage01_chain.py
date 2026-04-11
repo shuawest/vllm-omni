@@ -42,7 +42,6 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
-import math
 import os
 import sys
 import time
@@ -52,10 +51,7 @@ from pathlib import Path
 
 def _load_moshi_shim() -> object:
     repo_root = Path(__file__).resolve().parents[3]  # .../vllm-omni/
-    shim_path = (
-        repo_root
-        / "vllm_omni/model_executor/models/personaplex/_moshi/__init__.py"
-    )
+    shim_path = repo_root / "vllm_omni/model_executor/models/personaplex/_moshi/__init__.py"
     if not shim_path.exists():
         raise FileNotFoundError(f"Could not find _moshi shim at {shim_path}")
     spec = importlib.util.spec_from_file_location("_personaplex_moshi", shim_path)
@@ -82,9 +78,7 @@ def _find_personaplex_checkpoint() -> tuple[str, str]:
     if not main.exists():
         raise FileNotFoundError(f"Missing {main}")
     if not mimi_candidates:
-        raise FileNotFoundError(
-            f"No tokenizer-*-checkpoint*.safetensors in {snap}"
-        )
+        raise FileNotFoundError(f"No tokenizer-*-checkpoint*.safetensors in {snap}")
     return str(main), str(mimi_candidates[0])
 
 
@@ -106,16 +100,17 @@ def _save_wav_pcm16(path: str, waveform_1d, sample_rate: int) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--num-frames", type=int, default=20,
-                        help="Number of frames to step LMGen for.")
-    parser.add_argument("--device", type=str, default="cpu",
-                        help="Torch device: cpu | cuda | cuda:0 | ...")
-    parser.add_argument("--dtype", type=str, default="bf16",
-                        choices=["bf16", "fp16", "fp32"],
-                        help="Weight dtype for LMModel.")
-    parser.add_argument("--save-wav", type=str, default=None,
-                        help="Optional path to write a 16-bit PCM WAV of the "
-                             "decoded waveform (stdlib ``wave``, no extra deps).")
+    parser.add_argument("--num-frames", type=int, default=20, help="Number of frames to step LMGen for.")
+    parser.add_argument("--device", type=str, default="cpu", help="Torch device: cpu | cuda | cuda:0 | ...")
+    parser.add_argument(
+        "--dtype", type=str, default="bf16", choices=["bf16", "fp16", "fp32"], help="Weight dtype for LMModel."
+    )
+    parser.add_argument(
+        "--save-wav",
+        type=str,
+        default=None,
+        help="Optional path to write a 16-bit PCM WAV of the decoded waveform (stdlib ``wave``, no extra deps).",
+    )
     args = parser.parse_args()
 
     import torch
@@ -129,9 +124,8 @@ def main() -> int:
     device = torch.device(args.device)
 
     print("=" * 70)
-    print(f"PersonaPlex stage 0 → 1 chain sanity")
-    print(f"device = {device} | dtype = {torch_dtype} | "
-          f"num_frames = {args.num_frames}")
+    print("PersonaPlex stage 0 → 1 chain sanity")
+    print(f"device = {device} | dtype = {torch_dtype} | num_frames = {args.num_frames}")
     print("=" * 70)
 
     _moshi = _load_moshi_shim()
@@ -143,8 +137,10 @@ def main() -> int:
     t0 = time.time()
     lm = _moshi.build_lm_model(main_weights, device=device, dtype=torch_dtype)  # type: ignore[attr-defined]
     lm.eval()
-    print(f"\n[1] LMModel built in {time.time() - t0:.1f}s "
-          f"(dim={lm.dim}, dep_q={lm.dep_q}, num_codebooks={lm.num_codebooks})")
+    print(
+        f"\n[1] LMModel built in {time.time() - t0:.1f}s "
+        f"(dim={lm.dim}, dep_q={lm.dep_q}, num_codebooks={lm.num_codebooks})"
+    )
 
     lm_gen = _moshi.build_lm_gen(lm, device=device)  # type: ignore[attr-defined]
     print(f"[2] LMGen built (max_delay={lm_gen.max_delay})")
@@ -152,19 +148,23 @@ def main() -> int:
     # -- Stage 1: Mimi codec ------------------------------------------------
     t0 = time.time()
     codec = _moshi.build_mimi_codec(  # type: ignore[attr-defined]
-        mimi_weights, device=device, num_codebooks_decode=8,
+        mimi_weights,
+        device=device,
+        num_codebooks_decode=8,
     )
     codec.eval()
     sample_rate = int(codec.sample_rate)
     frame_rate = float(codec.frame_rate)
-    print(f"[3] Mimi codec built in {time.time() - t0:.1f}s "
-          f"(sr={sample_rate}, frame_rate={frame_rate}, "
-          f"num_codebooks={codec.num_codebooks})")
+    print(
+        f"[3] Mimi codec built in {time.time() - t0:.1f}s "
+        f"(sr={sample_rate}, frame_rate={frame_rate}, "
+        f"num_codebooks={codec.num_codebooks})"
+    )
 
     # -- Run stage 0 to collect N frames of Moshi audio codes ---------------
     silence = _moshi.get_silence_user_codes(device, batch_size=1)  # type: ignore[attr-defined]
     lm_gen.streaming_forever(1)
-    print(f"\n[4] streaming mode entered (batch_size=1)")
+    print("\n[4] streaming mode entered (batch_size=1)")
     print(f"--- stepping {args.num_frames} frames ---")
 
     emitted_moshi_frames: list[torch.Tensor] = []  # each is [1, 8]
@@ -185,8 +185,10 @@ def main() -> int:
     emit_count = len(emitted_moshi_frames)
     print(f"    warmup frames        : {warmup}")
     print(f"    emitted frames       : {emit_count}")
-    print(f"    stage-0 total time   : {stage0_elapsed:.1f}s "
-          f"({stage0_elapsed / max(args.num_frames, 1) * 1000:.0f} ms/frame)")
+    print(
+        f"    stage-0 total time   : {stage0_elapsed:.1f}s "
+        f"({stage0_elapsed / max(args.num_frames, 1) * 1000:.0f} ms/frame)"
+    )
     if emitted_text_tokens:
         print(f"    text tokens (first10): {emitted_text_tokens[:10]}")
 
@@ -195,20 +197,16 @@ def main() -> int:
         return 1
 
     # Stack into [B=1, Q=8, T=emit_count] long tensor.
-    codes_bqt = torch.stack(emitted_moshi_frames, dim=-1).to(
-        device=device, dtype=torch.long
-    )  # [1, 8, T]
+    codes_bqt = torch.stack(emitted_moshi_frames, dim=-1).to(device=device, dtype=torch.long)  # [1, 8, T]
     assert codes_bqt.shape == (1, 8, emit_count), codes_bqt.shape
-    print(f"\n[5] stacked codes : shape={tuple(codes_bqt.shape)}, "
-          f"min={int(codes_bqt.min())}, max={int(codes_bqt.max())}")
-    assert 0 <= int(codes_bqt.min())
-    assert int(codes_bqt.max()) < lm.card, (
-        f"codes exceed audio card={lm.card}: max={int(codes_bqt.max())}"
+    print(
+        f"\n[5] stacked codes : shape={tuple(codes_bqt.shape)}, min={int(codes_bqt.min())}, max={int(codes_bqt.max())}"
     )
+    assert 0 <= int(codes_bqt.min())
+    assert int(codes_bqt.max()) < lm.card, f"codes exceed audio card={lm.card}: max={int(codes_bqt.max())}"
 
     # -- Stage 1: Mimi decode ----------------------------------------------
-    print(f"\n[6] running MimiModel.decode on [{codes_bqt.shape[0]}, "
-          f"{codes_bqt.shape[1]}, {codes_bqt.shape[2]}] ...")
+    print(f"\n[6] running MimiModel.decode on [{codes_bqt.shape[0]}, {codes_bqt.shape[1]}, {codes_bqt.shape[2]}] ...")
     t0 = time.time()
     with torch.no_grad():
         wav = codec.decode(codes_bqt)
@@ -230,8 +228,7 @@ def main() -> int:
     samples_per_frame = int(round(sample_rate / frame_rate))
     slack = 2 * samples_per_frame
     assert abs(n_samples - expected_samples) <= slack, (
-        f"sample count off by more than {slack}: got {n_samples}, "
-        f"expected ~{expected_samples}"
+        f"sample count off by more than {slack}: got {n_samples}, expected ~{expected_samples}"
     )
 
     # -- Numerical sanity on the waveform -----------------------------------
@@ -239,9 +236,8 @@ def main() -> int:
     assert torch.isfinite(wav_f32).all(), "non-finite samples in decoded waveform"
     wav_1d = wav_f32[0, 0]
     peak = float(wav_1d.abs().max())
-    rms = float(torch.sqrt((wav_1d ** 2).mean() + 1e-12))
-    print(f"\n[7] waveform stats   : peak={peak:.4f}, rms={rms:.4f}, "
-          f"duration={n_samples / sample_rate:.2f}s")
+    rms = float(torch.sqrt((wav_1d**2).mean() + 1e-12))
+    print(f"\n[7] waveform stats   : peak={peak:.4f}, rms={rms:.4f}, duration={n_samples / sample_rate:.2f}s")
     assert peak < 4.0, f"peak amplitude suspiciously large: {peak}"
     # Silence-prompt decode shouldn't be *exactly* zero — if it is, the
     # codec probably ran on the wrong device or the wrong codes.
@@ -250,8 +246,7 @@ def main() -> int:
     if args.save_wav:
         try:
             _save_wav_pcm16(args.save_wav, wav_1d, sample_rate)
-            print(f"[8] wrote WAV        : {args.save_wav} "
-                  f"({n_samples} samples @ {sample_rate} Hz)")
+            print(f"[8] wrote WAV        : {args.save_wav} ({n_samples} samples @ {sample_rate} Hz)")
         except Exception as e:  # pragma: no cover
             print(f"[8] WAV write failed : {e}")
 

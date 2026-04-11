@@ -66,10 +66,7 @@ from pathlib import Path
 
 def _load_moshi_shim() -> object:
     repo_root = Path(__file__).resolve().parents[3]
-    shim_path = (
-        repo_root
-        / "vllm_omni/model_executor/models/personaplex/_moshi/__init__.py"
-    )
+    shim_path = repo_root / "vllm_omni/model_executor/models/personaplex/_moshi/__init__.py"
     if not shim_path.exists():
         raise FileNotFoundError(f"Could not find _moshi shim at {shim_path}")
     spec = importlib.util.spec_from_file_location("_personaplex_moshi", shim_path)
@@ -83,9 +80,7 @@ def _find_personaplex_checkpoint() -> tuple[str, str]:
     hf_cache = Path(os.environ.get("HF_HOME", Path.home() / ".cache/huggingface"))
     snapshots_root = hf_cache / "hub/models--nvidia--personaplex-7b-v1/snapshots"
     if not snapshots_root.exists():
-        raise FileNotFoundError(
-            f"PersonaPlex checkpoint not found under {snapshots_root}."
-        )
+        raise FileNotFoundError(f"PersonaPlex checkpoint not found under {snapshots_root}.")
     snapshots = sorted(snapshots_root.iterdir())
     if not snapshots:
         raise FileNotFoundError(f"No snapshot directories in {snapshots_root}.")
@@ -95,9 +90,7 @@ def _find_personaplex_checkpoint() -> tuple[str, str]:
     if not main.exists():
         raise FileNotFoundError(f"Missing {main}")
     if not mimi_candidates:
-        raise FileNotFoundError(
-            f"No tokenizer-*-checkpoint*.safetensors in {snap}"
-        )
+        raise FileNotFoundError(f"No tokenizer-*-checkpoint*.safetensors in {snap}")
     return str(main), str(mimi_candidates[0])
 
 
@@ -114,13 +107,11 @@ def _synthesize_test_audio(duration_sec: float, sample_rate: int):
     * Amplitude is ≈0.2 peak, well below clipping.
     """
     import numpy as np
+
     n = int(round(duration_sec * sample_rate))
     t = np.arange(n, dtype=np.float32) / float(sample_rate)
     freq_sweep = 440.0 + 220.0 * (t / max(duration_sec, 1e-6))  # 440 → 660 Hz
-    signal = (
-        0.15 * np.sin(2.0 * math.pi * freq_sweep * t)
-        + 0.08 * np.sin(2.0 * math.pi * 660.0 * t)
-    )
+    signal = 0.15 * np.sin(2.0 * math.pi * freq_sweep * t) + 0.08 * np.sin(2.0 * math.pi * 660.0 * t)
     envelope = 0.5 * (1.0 - np.cos(2.0 * math.pi * np.clip(t / duration_sec, 0, 1)))
     signal = (signal * envelope).astype(np.float32)
     return signal[None, :]  # (1, T) — mono
@@ -145,22 +136,30 @@ def _save_wav_pcm16(path: str, waveform_1d, sample_rate: int) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--input-wav", type=str, default=None,
-                        help="Optional path to an input WAV file. If omitted, "
-                             "a deterministic 440→660 Hz tone is synthesized.")
-    parser.add_argument("--duration-sec", type=float, default=2.0,
-                        help="Duration of the synthesized input tone in seconds "
-                             "(ignored when --input-wav is provided).")
+    parser.add_argument(
+        "--input-wav",
+        type=str,
+        default=None,
+        help="Optional path to an input WAV file. If omitted, a deterministic 440→660 Hz tone is synthesized.",
+    )
+    parser.add_argument(
+        "--duration-sec",
+        type=float,
+        default=2.0,
+        help="Duration of the synthesized input tone in seconds (ignored when --input-wav is provided).",
+    )
     parser.add_argument("--device", type=str, default="cpu")
-    parser.add_argument("--dtype", type=str, default="bf16",
-                        choices=["bf16", "fp16", "fp32"])
-    parser.add_argument("--output-wav", type=str, default=None,
-                        help="Optional path to write the decoded agent waveform.")
-    parser.add_argument("--input-wav-save", type=str, default=None,
-                        help="Optional path to save the synthesized input (useful "
-                             "when --input-wav is not provided).")
-    parser.add_argument("--seed", type=int, default=42,
-                        help="Torch RNG seed for reproducible sampling.")
+    parser.add_argument("--dtype", type=str, default="bf16", choices=["bf16", "fp16", "fp32"])
+    parser.add_argument(
+        "--output-wav", type=str, default=None, help="Optional path to write the decoded agent waveform."
+    )
+    parser.add_argument(
+        "--input-wav-save",
+        type=str,
+        default=None,
+        help="Optional path to save the synthesized input (useful when --input-wav is not provided).",
+    )
+    parser.add_argument("--seed", type=int, default=42, help="Torch RNG seed for reproducible sampling.")
     args = parser.parse_args()
 
     import numpy as np
@@ -188,8 +187,10 @@ def main() -> int:
     t0 = time.time()
     lm = _moshi.build_lm_model(main_weights, device=device, dtype=torch_dtype)  # type: ignore[attr-defined]
     lm.eval()
-    print(f"\n[1] LMModel built in {time.time() - t0:.1f}s "
-          f"(dim={lm.dim}, dep_q={lm.dep_q}, num_codebooks={lm.num_codebooks})")
+    print(
+        f"\n[1] LMModel built in {time.time() - t0:.1f}s "
+        f"(dim={lm.dim}, dep_q={lm.dep_q}, num_codebooks={lm.num_codebooks})"
+    )
 
     lm_gen = _moshi.build_lm_gen(lm, device=device)  # type: ignore[attr-defined]
     print(f"[2] LMGen built (max_delay={lm_gen.max_delay})")
@@ -206,8 +207,10 @@ def main() -> int:
     sample_rate = int(mimi_enc.sample_rate)
     frame_rate = float(mimi_enc.frame_rate)
     frame_size = int(sample_rate / frame_rate)
-    print(f"[3] Mimi enc/dec built in {time.time() - t0:.1f}s "
-          f"(sr={sample_rate}, frame_rate={frame_rate}, frame_size={frame_size})")
+    print(
+        f"[3] Mimi enc/dec built in {time.time() - t0:.1f}s "
+        f"(sr={sample_rate}, frame_rate={frame_rate}, frame_size={frame_size})"
+    )
 
     # -- Prepare input waveform --------------------------------------------
     if args.input_wav is not None:
@@ -229,13 +232,13 @@ def main() -> int:
     mimi_enc.streaming_forever(1)
     mimi_dec.streaming_forever(1)
     lm_gen.streaming_forever(1)
-    print(f"[5] streaming mode entered (B=1) on mimi_enc, mimi_dec, lm_gen")
+    print("[5] streaming mode entered (B=1) on mimi_enc, mimi_dec, lm_gen")
 
     # -- Drive the bidirectional loop --------------------------------------
     # Iterate the input waveform in frame-sized chunks via the shim
     # generator, feed each [1, 8, 1] into LMGen, decode the emitted agent
     # audio codes column-by-column via mimi_dec.
-    print(f"\n[6] running encode → LMGen → decode loop ...")
+    print("\n[6] running encode → LMGen → decode loop ...")
     emitted_pcm_frames: list[torch.Tensor] = []
     emitted_text_tokens: list[int] = []
     n_warmup = 0
@@ -244,7 +247,9 @@ def main() -> int:
 
     t_loop_start = time.time()
     user_code_iter = _moshi.iter_user_audio_codes(  # type: ignore[attr-defined]
-        mimi_enc, waveform_ct, sample_rate=sample_rate,
+        mimi_enc,
+        waveform_ct,
+        sample_rate=sample_rate,
     )
 
     with torch.no_grad():
@@ -257,9 +262,7 @@ def main() -> int:
             if tokens is None:
                 n_warmup += 1
                 continue
-            assert tokens.shape == (1, 17, 1), (
-                f"frame {n_user_frames}: bad LMGen output shape {tuple(tokens.shape)}"
-            )
+            assert tokens.shape == (1, 17, 1), f"frame {n_user_frames}: bad LMGen output shape {tuple(tokens.shape)}"
             text_tok = int(tokens[0, 0, 0].item())
             emitted_text_tokens.append(text_tok)
             # Decode agent audio frame (rows 1..8) via mimi_dec. Streaming
@@ -275,8 +278,7 @@ def main() -> int:
     print(f"    user frames         : {n_user_frames}")
     print(f"    warmup              : {n_warmup}")
     print(f"    emitted             : {n_emitted}")
-    print(f"    loop time           : {loop_elapsed:.1f}s "
-          f"({loop_elapsed / max(n_user_frames, 1) * 1000:.0f} ms/frame)")
+    print(f"    loop time           : {loop_elapsed:.1f}s ({loop_elapsed / max(n_user_frames, 1) * 1000:.0f} ms/frame)")
     if emitted_text_tokens:
         print(f"    text tokens (first10): {emitted_text_tokens[:10]}")
 
@@ -292,9 +294,8 @@ def main() -> int:
         f"sample count mismatch: got {output_pcm.numel()}, expected {expected_samples}"
     )
     peak = float(output_pcm.abs().max())
-    rms = float(torch.sqrt((output_pcm ** 2).mean() + 1e-12))
-    print(f"\n[7] output waveform  : {output_pcm.numel()} samples "
-          f"({output_pcm.numel() / sample_rate:.2f}s)")
+    rms = float(torch.sqrt((output_pcm**2).mean() + 1e-12))
+    print(f"\n[7] output waveform  : {output_pcm.numel()} samples ({output_pcm.numel() / sample_rate:.2f}s)")
     print(f"    peak={peak:.4f}  rms={rms:.4f}")
     assert peak < 4.0, f"peak too large: {peak}"
     assert peak > 1e-5, f"peak ~ 0, decoder produced silence: {peak}"

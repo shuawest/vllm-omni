@@ -36,7 +36,6 @@ import torch
 import torch.nn as nn
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
-from vllm.model_executor.models.utils import maybe_prefix
 from vllm.sequence import IntermediateTensors
 
 from vllm_omni.model_executor.models.output_templates import OmniOutput
@@ -52,17 +51,17 @@ logger = init_logger(__name__)
 # authoritative inventory.
 KYUTAI_PREFIX_ROUTING: dict[str, str] = {
     # Main temporal transformer ("Helium").
-    "transformer.":        "main_decoder.transformer.",
-    "text_emb.":           "main_decoder.text_emb.",
-    "text_linear.":        "main_decoder.text_linear.",
-    "out_norm.":           "main_decoder.out_norm.",
-    "emb.":                "main_decoder.emb.",           # ModuleList, len=16
+    "transformer.": "main_decoder.transformer.",
+    "text_emb.": "main_decoder.text_emb.",
+    "text_linear.": "main_decoder.text_linear.",
+    "out_norm.": "main_decoder.out_norm.",
+    "emb.": "main_decoder.emb.",  # ModuleList, len=16
     # Depth decoder ("Depformer").
-    "depformer.":          "depth_decoder.depformer.",
-    "depformer_in.":       "depth_decoder.depformer_in.",
-    "depformer_emb.":      "depth_decoder.depformer_emb.",
+    "depformer.": "depth_decoder.depformer.",
+    "depformer_in.": "depth_decoder.depformer_in.",
+    "depformer_emb.": "depth_decoder.depformer_emb.",
     "depformer_text_emb.": "depth_decoder.depformer_text_emb.",
-    "linears.":            "depth_decoder.linears.",
+    "linears.": "depth_decoder.linears.",
 }
 
 
@@ -72,7 +71,7 @@ class PersonaPlexUnifiedForConditionalGeneration(nn.Module):
     # vLLM-Omni worker protocol flags ---------------------------------------
     have_multimodal_outputs = True
     input_modalities = "audio"
-    has_preprocess = True          # embed user audio + voice prompt into the cache
+    has_preprocess = True  # embed user audio + voice prompt into the cache
     has_postprocess = False
     enable_update_additional_information = True
     # PersonaPlex runs its own text+audio sampling inside ``_step_frame``
@@ -93,7 +92,9 @@ class PersonaPlexUnifiedForConditionalGeneration(nn.Module):
             logger.warning(
                 "PersonaPlex: hf_config is %s, not PersonaPlexConfig; "
                 "falling back to default LMKwargs (dim=%d, dep_q=%d).",
-                type(hf_cfg).__name__, lm_kwargs.dim, lm_kwargs.dep_q,
+                type(hf_cfg).__name__,
+                lm_kwargs.dim,
+                lm_kwargs.dep_q,
             )
         else:
             lm_kwargs = hf_cfg.lm_kwargs
@@ -123,9 +124,9 @@ class PersonaPlexUnifiedForConditionalGeneration(nn.Module):
         self._frames_buffer: dict[str, torch.Tensor] = {}
 
         self._lm_model = None  # real ``moshi.models.lm.LMModel`` set by _ensure_lm_model_loaded
-        self._lm_gen = None    # NVIDIA ``LMGen`` wrapper that owns streaming state
+        self._lm_gen = None  # NVIDIA ``LMGen`` wrapper that owns streaming state
         self._streaming_active = False  # True once streaming_forever(B) has been called
-        self._frame_idx: int = 0        # Frames emitted for the current request
+        self._frame_idx: int = 0  # Frames emitted for the current request
 
         # Encoder-side Mimi codec (lazy), used by ``preprocess()`` to turn
         # raw user-audio waveform chunks into ``[1, 8, 1]`` code columns. Kept
@@ -169,8 +170,7 @@ class PersonaPlexUnifiedForConditionalGeneration(nn.Module):
         int4_env = os.environ.get("PERSONAPLEX_INT4_PATH")
         if int4_env and os.path.isfile(int4_env):
             logger.info(
-                "PersonaPlexUnified: using int4 weights from "
-                "PERSONAPLEX_INT4_PATH=%s",
+                "PersonaPlexUnified: using int4 weights from PERSONAPLEX_INT4_PATH=%s",
                 int4_env,
             )
             return int4_env
@@ -199,7 +199,8 @@ class PersonaPlexUnifiedForConditionalGeneration(nn.Module):
 
         # 4) Fall back to any ``*.safetensors`` that is NOT a Mimi tokenizer file.
         extras = sorted(
-            p for p in glob.glob(os.path.join(model_path, "*.safetensors"))
+            p
+            for p in glob.glob(os.path.join(model_path, "*.safetensors"))
             if not os.path.basename(p).startswith("tokenizer-")
         )
         if extras:
@@ -267,14 +268,8 @@ class PersonaPlexUnifiedForConditionalGeneration(nn.Module):
         hf_cfg = getattr(self.vllm_config.model_config, "hf_config", None)
         sampling = getattr(hf_cfg, "_sampling_defaults", {}) or {}
         mimi_kwargs = getattr(hf_cfg, "mimi_kwargs", None)
-        sample_rate = (
-            mimi_kwargs.sample_rate if mimi_kwargs is not None
-            else self.lm_kwargs_sample_rate_default()
-        )
-        frame_rate = (
-            mimi_kwargs.frame_rate if mimi_kwargs is not None
-            else 12.5
-        )
+        sample_rate = mimi_kwargs.sample_rate if mimi_kwargs is not None else self.lm_kwargs_sample_rate_default()
+        frame_rate = mimi_kwargs.frame_rate if mimi_kwargs is not None else 12.5
         self._lm_gen = build_lm_gen(
             self._lm_model,
             device=device,
@@ -289,9 +284,13 @@ class PersonaPlexUnifiedForConditionalGeneration(nn.Module):
         logger.info(
             "PersonaPlexUnified: built real LMModel + LMGen from %s "
             "(device=%s, dim=%d, n_q=%d, dep_q=%d, sr=%d, frame_rate=%.2f).",
-            weights_path, device,
-            self.lm_kwargs.dim, self.lm_kwargs.n_q, self.lm_kwargs.dep_q,
-            int(sample_rate), float(frame_rate),
+            weights_path,
+            device,
+            self.lm_kwargs.dim,
+            self.lm_kwargs.n_q,
+            self.lm_kwargs.dep_q,
+            int(sample_rate),
+            float(frame_rate),
         )
         return self._lm_model
 
@@ -309,9 +308,7 @@ class PersonaPlexUnifiedForConditionalGeneration(nn.Module):
         ``step()`` to allocate the circular cache. Subsequent requests call
         ``reset_streaming()`` to zero out the offset without re-allocating.
         """
-        assert self._lm_gen is not None, (
-            "LMGen not built — call _ensure_lm_model_loaded() first."
-        )
+        assert self._lm_gen is not None, "LMGen not built — call _ensure_lm_model_loaded() first."
         if not self._streaming_active:
             self._lm_gen.streaming_forever(batch_size)
             self._streaming_active = True
@@ -349,12 +346,9 @@ class PersonaPlexUnifiedForConditionalGeneration(nn.Module):
               * ``"is_warmup"``: bool — ``True`` if LMGen is still in its
                 delay-alignment phase (``offset <= max_delay``).
         """
-        assert self._lm_gen is not None, (
-            "LMGen not built — call _ensure_lm_model_loaded() first."
-        )
+        assert self._lm_gen is not None, "LMGen not built — call _ensure_lm_model_loaded() first."
         assert self._streaming_active, (
-            "LMGen streaming state not initialized — call "
-            "_reset_for_new_request() before _step_frame()."
+            "LMGen streaming state not initialized — call _reset_for_new_request() before _step_frame()."
         )
 
         from ._moshi import get_silence_user_codes
@@ -444,9 +438,7 @@ class PersonaPlexUnifiedForConditionalGeneration(nn.Module):
         from ._moshi import build_mimi_codec
 
         model_path: str = self.vllm_config.model_config.model
-        mimi_candidates = sorted(
-            _glob.glob(os.path.join(model_path, "tokenizer-*-checkpoint*.safetensors"))
-        )
+        mimi_candidates = sorted(_glob.glob(os.path.join(model_path, "tokenizer-*-checkpoint*.safetensors")))
         if not mimi_candidates:
             raise FileNotFoundError(
                 f"PersonaPlexUnified: no Mimi encoder weights found in "
@@ -461,9 +453,10 @@ class PersonaPlexUnifiedForConditionalGeneration(nn.Module):
         encoder.eval()
         self._user_mimi_encoder = encoder
         logger.info(
-            "PersonaPlexUnified: built user-side Mimi encoder from %s "
-            "(device=%s, codebooks=%d).",
-            mimi_candidates[0], device, self.lm_kwargs.AUDIO_TOKENS_PER_STREAM,
+            "PersonaPlexUnified: built user-side Mimi encoder from %s (device=%s, codebooks=%d).",
+            mimi_candidates[0],
+            device,
+            self.lm_kwargs.AUDIO_TOKENS_PER_STREAM,
         )
         return encoder
 
@@ -606,7 +599,8 @@ class PersonaPlexUnifiedForConditionalGeneration(nn.Module):
                 # Take only the first emitted column; callers drive one
                 # frame at a time so there should be exactly one.
                 code_iter = iter_user_audio_codes(
-                    self._user_mimi_encoder, wav_tensor,
+                    self._user_mimi_encoder,
+                    wav_tensor,
                 )
                 first_frame = next(code_iter, None)
                 if first_frame is not None:
@@ -702,7 +696,8 @@ class PersonaPlexUnifiedForConditionalGeneration(nn.Module):
         elif positions is not None and positions.numel() > 0:
             num_tokens = int(positions.shape[0])
         stub_device = (
-            self._lm_model.device if self._lm_model is not None
+            self._lm_model.device
+            if self._lm_model is not None
             else (input_ids.device if input_ids is not None else torch.device("cpu"))
         )
         stub_dtype = self.vllm_config.model_config.dtype
@@ -713,9 +708,7 @@ class PersonaPlexUnifiedForConditionalGeneration(nn.Module):
         )
 
         runtime_ai_list: list[dict[str, Any]] = (
-            runtime_additional_information
-            or kwargs.get("runtime_additional_information")
-            or [{}]
+            runtime_additional_information or kwargs.get("runtime_additional_information") or [{}]
         )
         req_info: dict[str, Any] = runtime_ai_list[0] if runtime_ai_list else {}
 
@@ -848,7 +841,7 @@ class PersonaPlexUnifiedForConditionalGeneration(nn.Module):
         """
         for src, dst in KYUTAI_PREFIX_ROUTING.items():
             if name.startswith(src):
-                return dst + name[len(src):]
+                return dst + name[len(src) :]
         return None
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:

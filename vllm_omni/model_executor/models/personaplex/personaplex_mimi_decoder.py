@@ -222,7 +222,9 @@ class PersonaPlexMimiDecoder(nn.Module):
                     logger.warning(
                         "PersonaPlex Mimi decoder: input_ids length %d not divisible "
                         "by num_codebooks %d; returning empty audio for request %d.",
-                        n, q, i,
+                        n,
+                        q,
+                        i,
                     )
                 continue
             frames = n // q
@@ -289,9 +291,7 @@ class PersonaPlexMimiDecoder(nn.Module):
         if isinstance(model_outputs, OmniOutput):
             return model_outputs
         if not (isinstance(model_outputs, tuple) and len(model_outputs) == 2):
-            raise TypeError(
-                f"PersonaPlexMimiDecoder expected (audio_tensor, sr), got {type(model_outputs)}"
-            )
+            raise TypeError(f"PersonaPlexMimiDecoder expected (audio_tensor, sr), got {type(model_outputs)}")
         audio_tensor, sr = model_outputs
         return OmniOutput(
             text_hidden_states=None,

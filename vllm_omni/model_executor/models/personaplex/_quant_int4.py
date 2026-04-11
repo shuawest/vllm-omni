@@ -31,15 +31,15 @@ See also
 - ``design/personaplex/07-quantization-orin.md`` — design rationale.
 - ``design/personaplex/13-quant-fit-check.md`` — measured footprint.
 """
+
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from typing import Any
 
 import torch
 import torch.nn as nn
 from safetensors import safe_open
-
 
 # -- Format constants --------------------------------------------------------
 
@@ -109,9 +109,7 @@ class Int4Linear(nn.Module):
         self.has_bias = bool(bias)
         if bias:
             # Bias is small; bf16 is fine and matches the dequant dtype.
-            self.bias = nn.Parameter(
-                torch.zeros(self.out_features, dtype=dtype, device=device)
-            )
+            self.bias = nn.Parameter(torch.zeros(self.out_features, dtype=dtype, device=device))
         else:
             self.register_parameter("bias", None)
 
@@ -138,7 +136,6 @@ class Int4Linear(nn.Module):
         packed = self.packed
         scale = self.scale
         out_f = self.out_features
-        in_f = self.in_features
 
         # Unpack two nibbles per byte.
         lo = packed & 0x0F
@@ -186,12 +183,10 @@ class Int4Linear(nn.Module):
         used by :func:`stream_load_int4_state_dict`.
         """
         assert packed.shape == self.packed.shape, (
-            f"Int4Linear.copy_packed_: packed shape {tuple(packed.shape)} "
-            f"!= buffer shape {tuple(self.packed.shape)}"
+            f"Int4Linear.copy_packed_: packed shape {tuple(packed.shape)} != buffer shape {tuple(self.packed.shape)}"
         )
         assert scale.shape == self.scale.shape, (
-            f"Int4Linear.copy_packed_: scale shape {tuple(scale.shape)} "
-            f"!= buffer shape {tuple(self.scale.shape)}"
+            f"Int4Linear.copy_packed_: scale shape {tuple(scale.shape)} != buffer shape {tuple(self.scale.shape)}"
         )
         self.packed.copy_(packed.to(self.packed.dtype))
         self.scale.copy_(scale.to(self.scale.dtype))
@@ -383,17 +378,13 @@ def _int4_smha_init_streaming_state(self, batch_size: int):
         if self.weights_per_step:
             capacity = self.weights_per_step
         else:
-            raise RuntimeError(
-                "Cannot create a streaming KVCache without a context to estimate capacity."
-            )
+            raise RuntimeError("Cannot create a streaming KVCache without a context to estimate capacity.")
     else:
         capacity = self.context
     device = self._in_proj_packed.device
     dtype = self._in_proj_dequant_dtype
     dim_per_head = self.embed_dim // self.num_heads
-    kv_cache = RingKVCache(
-        batch_size, self.num_heads, dim_per_head, capacity, device, dtype
-    )
+    kv_cache = RingKVCache(batch_size, self.num_heads, dim_per_head, capacity, device, dtype)
     return _MHAState(
         kv_cache,
         offset=torch.zeros(1, device=device, dtype=torch.long),
@@ -460,7 +451,6 @@ def _smha_install_int4(
     pad_in = (-in_features) % 2
     in_padded = in_features + pad_in
     n_groups = (in_padded + group_size - 1) // group_size
-    in_padded_group = n_groups * group_size
 
     # Allocate empty packed/scale buffers on the target device. Filled
     # later by the stream loader.
@@ -510,8 +500,7 @@ def swap_smha_to_int4(
         from moshi.modules.transformer import StreamingMultiheadAttention
     except ImportError as e:
         raise ImportError(
-            "swap_smha_to_int4: cannot import "
-            "moshi.modules.transformer.StreamingMultiheadAttention"
+            "swap_smha_to_int4: cannot import moshi.modules.transformer.StreamingMultiheadAttention"
         ) from e
 
     swapped: list[str] = []
@@ -630,7 +619,9 @@ def stream_load_int4_state_dict(
     ``unexpected``.
     """
     if key_remap is None:
-        key_remap = lambda k: k
+
+        def key_remap(k: str) -> str:
+            return k
 
     # Build lookups for the module tree.
     #
@@ -703,24 +694,17 @@ def stream_load_int4_state_dict(
                 smha_copy_packed_in_proj_(smha, packed, scale)
                 stats["num_packed_smha"] += 1
                 if verbose:
-                    print(
-                        f"  [int4 smha] {mod_name}: {tuple(packed.shape)} u8 + "
-                        f"{tuple(scale.shape)} f16"
-                    )
+                    print(f"  [int4 smha] {mod_name}: {tuple(packed.shape)} u8 + {tuple(scale.shape)} f16")
                 continue
 
             if not remapped.endswith(".weight"):
                 raise ValueError(
-                    f"packed key {orig_key!r} (remapped {remapped!r}) is "
-                    f"neither a '.weight' nor an '.in_proj_weight'"
+                    f"packed key {orig_key!r} (remapped {remapped!r}) is neither a '.weight' nor an '.in_proj_weight'"
                 )
             mod_name = remapped[: -len(".weight")]
             target = int4_modules.get(mod_name)
             if target is None:
-                msg = (
-                    f"stream_load_int4_state_dict: no Int4Linear at "
-                    f"{mod_name!r} (from packed key {orig_key!r})"
-                )
+                msg = f"stream_load_int4_state_dict: no Int4Linear at {mod_name!r} (from packed key {orig_key!r})"
                 if strict_packed:
                     raise KeyError(msg)
                 stats["missing_packed"].append(mod_name)
@@ -736,8 +720,7 @@ def stream_load_int4_state_dict(
             target.copy_packed_(packed, scale)
             stats["num_packed"] += 1
             if verbose:
-                print(f"  [int4] {mod_name}: {tuple(packed.shape)} u8 + "
-                      f"{tuple(scale.shape)} f16")
+                print(f"  [int4] {mod_name}: {tuple(packed.shape)} u8 + {tuple(scale.shape)} f16")
 
         # -- Kept bf16 tensors → module state_dict ---------------------------
         for orig_key in kept_keys:
@@ -746,8 +729,7 @@ def stream_load_int4_state_dict(
             if remapped not in sd:
                 if strict_kept:
                     raise KeyError(
-                        f"stream_load_int4_state_dict: kept key {orig_key!r} "
-                        f"(remapped {remapped!r}) not in state_dict"
+                        f"stream_load_int4_state_dict: kept key {orig_key!r} (remapped {remapped!r}) not in state_dict"
                     )
                 stats["missing_kept"].append(remapped)
                 continue

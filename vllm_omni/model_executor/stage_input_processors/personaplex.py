@@ -61,8 +61,7 @@ def unified2mimi(
         audio_codes = output.multimodal_output.get("moshi_audio_codes")
         if audio_codes is None:
             logger.warning(
-                "PersonaPlex unified2mimi: request %d has no moshi_audio_codes; "
-                "emitting empty Mimi prompt.",
+                "PersonaPlex unified2mimi: request %d has no moshi_audio_codes; emitting empty Mimi prompt.",
                 request_idx,
             )
             mimi_inputs.append(
@@ -106,9 +105,10 @@ def unified2mimi(
             # batch/num_tokens axis. Treat as ``[Q, T=1]``.
             if codes.shape[0] != q_dec:
                 logger.error(
-                    "PersonaPlex unified2mimi: 1-D codes of length %d; "
-                    "expected %d. Dropping request %d.",
-                    codes.shape[0], q_dec, request_idx,
+                    "PersonaPlex unified2mimi: 1-D codes of length %d; expected %d. Dropping request %d.",
+                    codes.shape[0],
+                    q_dec,
+                    request_idx,
                 )
                 continue
             codes = codes.view(q_dec, 1)
@@ -117,9 +117,10 @@ def unified2mimi(
             # through, slice to the Moshi half.
             if codes.shape[0] >= 2 * q_dec:
                 logger.debug(
-                    "PersonaPlex unified2mimi: slicing dual-stream [%d, T] "
-                    "→ Moshi-half [%d, T] for request %d.",
-                    codes.shape[0], q_dec, request_idx,
+                    "PersonaPlex unified2mimi: slicing dual-stream [%d, T] → Moshi-half [%d, T] for request %d.",
+                    codes.shape[0],
+                    q_dec,
+                    request_idx,
                 )
                 codes = codes[:q_dec, :]
             elif codes.shape[0] == q_dec and codes.shape[1] != q_dec:
@@ -131,23 +132,26 @@ def unified2mimi(
                 # ``torch.cat(..., dim=0)`` concatenates per-step
                 # ``[1, 8]`` tensors. Transpose to ``[Q, T]``.
                 logger.debug(
-                    "PersonaPlex unified2mimi: transposing accumulated "
-                    "[T=%d, Q=%d] → [Q, T] for request %d.",
-                    codes.shape[0], codes.shape[1], request_idx,
+                    "PersonaPlex unified2mimi: transposing accumulated [T=%d, Q=%d] → [Q, T] for request %d.",
+                    codes.shape[0],
+                    codes.shape[1],
+                    request_idx,
                 )
                 codes = codes.transpose(0, 1).contiguous()
             else:
                 logger.error(
                     "PersonaPlex unified2mimi: 2-D codes with shape %s — "
                     "neither axis matches Q=%d. Dropping request %d.",
-                    tuple(codes.shape), q_dec, request_idx,
+                    tuple(codes.shape),
+                    q_dec,
+                    request_idx,
                 )
                 continue
         else:
             logger.error(
-                "PersonaPlex unified2mimi: expected 1-D or 2-D [Q, T] codes, "
-                "got shape %s. Dropping request %d.",
-                tuple(codes.shape), request_idx,
+                "PersonaPlex unified2mimi: expected 1-D or 2-D [Q, T] codes, got shape %s. Dropping request %d.",
+                tuple(codes.shape),
+                request_idx,
             )
             continue
 

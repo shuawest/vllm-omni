@@ -64,10 +64,7 @@ def _load_moshi_shim() -> object:
     personaplex-venv, which has ``moshi_personaplex`` but no vLLM).
     """
     repo_root = Path(__file__).resolve().parents[3]  # .../vllm-omni/
-    shim_path = (
-        repo_root
-        / "vllm_omni/model_executor/models/personaplex/_moshi/__init__.py"
-    )
+    shim_path = repo_root / "vllm_omni/model_executor/models/personaplex/_moshi/__init__.py"
     if not shim_path.exists():
         raise FileNotFoundError(f"Could not find _moshi shim at {shim_path}")
     spec = importlib.util.spec_from_file_location("_personaplex_moshi", shim_path)
@@ -98,25 +95,24 @@ def _find_personaplex_checkpoint() -> tuple[str, str]:
     if not main.exists():
         raise FileNotFoundError(f"Missing {main}")
     if not mimi_candidates:
-        raise FileNotFoundError(
-            f"No tokenizer-*-checkpoint*.safetensors in {snap}"
-        )
+        raise FileNotFoundError(f"No tokenizer-*-checkpoint*.safetensors in {snap}")
     return str(main), str(mimi_candidates[0])
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--num-frames", type=int, default=20,
-                        help="Number of frames to step LMGen for.")
-    parser.add_argument("--device", type=str, default="cpu",
-                        help="Torch device: cpu | cuda | cuda:0 | ...")
-    parser.add_argument("--dtype", type=str, default="bf16",
-                        choices=["bf16", "fp16", "fp32"],
-                        help="Weight dtype for LMModel.")
-    parser.add_argument("--reset-midway", action="store_true",
-                        help="After the first half of frames, call "
-                             "reset_streaming() and restart. Exercises the "
-                             "request-boundary code path.")
+    parser.add_argument("--num-frames", type=int, default=20, help="Number of frames to step LMGen for.")
+    parser.add_argument("--device", type=str, default="cpu", help="Torch device: cpu | cuda | cuda:0 | ...")
+    parser.add_argument(
+        "--dtype", type=str, default="bf16", choices=["bf16", "fp16", "fp32"], help="Weight dtype for LMModel."
+    )
+    parser.add_argument(
+        "--reset-midway",
+        action="store_true",
+        help="After the first half of frames, call "
+        "reset_streaming() and restart. Exercises the "
+        "request-boundary code path.",
+    )
     args = parser.parse_args()
 
     import torch
@@ -130,9 +126,11 @@ def main() -> int:
     device = torch.device(args.device)
 
     print("=" * 70)
-    print(f"PersonaPlex stage-0 sanity — LMGen direct end-to-end")
-    print(f"device = {device} | dtype = {torch_dtype} | "
-          f"num_frames = {args.num_frames} | reset_midway = {args.reset_midway}")
+    print("PersonaPlex stage-0 sanity — LMGen direct end-to-end")
+    print(
+        f"device = {device} | dtype = {torch_dtype} | "
+        f"num_frames = {args.num_frames} | reset_midway = {args.reset_midway}"
+    )
     print("=" * 70)
 
     # 1. Load the _moshi shim and locate the checkpoint.
@@ -149,8 +147,7 @@ def main() -> int:
     n_params = sum(p.numel() for p in lm.parameters())
     print(f"\n[1] LMModel built in {build_lm_secs:.1f}s")
     print(f"    class = {type(lm).__module__}.{type(lm).__name__}")
-    print(f"    dim={lm.dim}, n_q={lm.n_q}, dep_q={lm.dep_q}, "
-          f"num_codebooks={lm.num_codebooks}, params={n_params:,}")
+    print(f"    dim={lm.dim}, n_q={lm.n_q}, dep_q={lm.dep_q}, num_codebooks={lm.num_codebooks}, params={n_params:,}")
     assert lm.dim == 4096, f"expected dim=4096, got {lm.dim}"
     assert lm.dep_q == 16, f"expected dep_q=16, got {lm.dep_q}"
     assert lm.num_codebooks == 17, f"expected num_codebooks=17, got {lm.num_codebooks}"
@@ -159,21 +156,22 @@ def main() -> int:
     t0 = time.time()
     lm_gen = _moshi.build_lm_gen(lm, device=device)  # type: ignore[attr-defined]
     print(f"\n[2] LMGen built in {time.time() - t0:.2f}s")
-    print(f"    max_delay={lm_gen.max_delay}, temp={lm_gen.temp}, "
-          f"temp_text={lm_gen.temp_text}, top_k={lm_gen.top_k}, "
-          f"top_k_text={lm_gen.top_k_text}")
+    print(
+        f"    max_delay={lm_gen.max_delay}, temp={lm_gen.temp}, "
+        f"temp_text={lm_gen.temp_text}, top_k={lm_gen.top_k}, "
+        f"top_k_text={lm_gen.top_k_text}"
+    )
 
     # 4. Silence user codes (what we feed per frame in TTS-only mode).
     silence = _moshi.get_silence_user_codes(device, batch_size=1)  # type: ignore[attr-defined]
-    print(f"\n[3] silence user codes shape = {tuple(silence.shape)}, "
-          f"dtype = {silence.dtype}")
+    print(f"\n[3] silence user codes shape = {tuple(silence.shape)}, dtype = {silence.dtype}")
     print(f"    values = {silence.flatten().cpu().tolist()}")
     assert silence.shape == (1, 8, 1), f"bad silence shape: {silence.shape}"
     assert silence.dtype == torch.long
 
     # 5. Enter streaming mode and step.
     lm_gen.streaming_forever(1)
-    print(f"\n[4] streaming mode entered (batch_size=1)")
+    print("\n[4] streaming mode entered (batch_size=1)")
 
     def run_frames(n: int, label: str) -> None:
         print(f"\n--- {label}: stepping {n} frames ---")
@@ -189,9 +187,7 @@ def main() -> int:
                 warmup_count += 1
                 continue
             emit_count += 1
-            assert out.shape == (1, 17, 1), (
-                f"frame {i}: expected [1, 17, 1], got {tuple(out.shape)}"
-            )
+            assert out.shape == (1, 17, 1), f"frame {i}: expected [1, 17, 1], got {tuple(out.shape)}"
             text_tok = int(out[0, 0, 0].item())
             audio_row = out[0, 1 : 1 + 8, 0]  # Moshi half
             user_audio_row = out[0, 1 + 8 :, 0]  # User half
@@ -199,28 +195,20 @@ def main() -> int:
             emitted_audio_min.append(int(audio_row.min().item()))
             emitted_audio_max.append(int(audio_row.max().item()))
             # Sanity: audio tokens are in [0, card=2048)
-            assert 0 <= audio_row.min().item(), (
-                f"frame {i}: negative audio token: {audio_row}"
-            )
-            assert audio_row.max().item() < lm.card, (
-                f"frame {i}: audio token >= card={lm.card}: {audio_row}"
-            )
+            assert 0 <= audio_row.min().item(), f"frame {i}: negative audio token: {audio_row}"
+            assert audio_row.max().item() < lm.card, f"frame {i}: audio token >= card={lm.card}: {audio_row}"
             # Text token in [0, text_card+1]
-            assert 0 <= text_tok <= lm.text_card, (
-                f"frame {i}: text token out of range: {text_tok}"
-            )
+            assert 0 <= text_tok <= lm.text_card, f"frame {i}: text token out of range: {text_tok}"
             # User-audio row should also be in range (LMGen fills these
             # from the user input we supplied).
             assert 0 <= user_audio_row.min().item() < lm.card, user_audio_row
         elapsed = time.time() - t_step_start
         print(f"    warmup (delay fill)    : {warmup_count} frames")
         print(f"    emitted                : {emit_count} frames")
-        print(f"    step latency (mean)    : "
-              f"{(elapsed / max(n, 1)) * 1000:.1f} ms/frame")
+        print(f"    step latency (mean)    : {(elapsed / max(n, 1)) * 1000:.1f} ms/frame")
         if emitted_text:
             print(f"    text tokens (first 10) : {emitted_text[:10]}")
-            print(f"    audio min/max (first 5): "
-                  f"{list(zip(emitted_audio_min[:5], emitted_audio_max[:5]))}")
+            print(f"    audio min/max (first 5): {list(zip(emitted_audio_min[:5], emitted_audio_max[:5]))}")
 
     run_frames(args.num_frames, "first pass")
 

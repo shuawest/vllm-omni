@@ -19,7 +19,6 @@ that depends on the vendored sources and runs on the dgxe build host.
 from __future__ import annotations
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -95,6 +94,7 @@ def test_personaplex_config_defaults_match_dgxe_findings():
     # Should still be a PretrainedConfig (so vLLM-Omni's hf_config plumbing
     # accepts it).
     from transformers import PretrainedConfig
+
     assert isinstance(cfg, PretrainedConfig)
     assert cfg.model_type == "personaplex"
 
@@ -110,16 +110,16 @@ def test_personaplex_config_defaults_match_dgxe_findings():
 # values; if NVIDIA reships the checkpoint with a different layout this
 # test surfaces it loudly.
 _OBSERVED_PREFIX_COUNTS = {
-    "transformer.":        192,
-    "depformer.":          216,
-    "emb.":                 16,
-    "linears.":             16,
-    "depformer_in.":        16,
-    "depformer_emb.":       15,
-    "depformer_text_emb.":   1,
-    "text_emb.":             1,
-    "text_linear.":          1,
-    "out_norm.":             1,
+    "transformer.": 192,
+    "depformer.": 216,
+    "emb.": 16,
+    "linears.": 16,
+    "depformer_in.": 16,
+    "depformer_emb.": 15,
+    "depformer_text_emb.": 1,
+    "text_emb.": 1,
+    "text_linear.": 1,
+    "out_norm.": 1,
 }
 
 
@@ -146,18 +146,17 @@ def test_kyutai_prefix_routing_has_no_duplicate_destinations():
 
     destinations = list(KYUTAI_PREFIX_ROUTING.values())
     assert len(destinations) == len(set(destinations)), (
-        "Two source prefixes map to the same destination — this would silently "
-        "overwrite weights during load_weights."
+        "Two source prefixes map to the same destination — this would silently overwrite weights during load_weights."
     )
 
 
 def test_load_weights_skeleton_routes_observed_keys():
     """Synthetic safetensors-style iterator routes through the prefix table."""
-    from vllm_omni.model_executor.models.personaplex.personaplex_unified import (
-        PersonaPlexUnifiedForConditionalGeneration,
-    )
     from vllm_omni.model_executor.models.personaplex.configuration_personaplex import (
         PersonaPlexConfig,
+    )
+    from vllm_omni.model_executor.models.personaplex.personaplex_unified import (
+        PersonaPlexUnifiedForConditionalGeneration,
     )
 
     vllm_config = SimpleNamespace(
@@ -169,35 +168,38 @@ def test_load_weights_skeleton_routes_observed_keys():
     # A few synthetic keys, one per observed prefix.
     fake_weights = [
         ("transformer.layers.0.self_attn.q_proj.weight", torch.zeros(1)),
-        ("depformer.layers.0.self_attn.q_proj.weight",   torch.zeros(1)),
-        ("emb.0.weight",                                  torch.zeros(1)),
-        ("linears.0.weight",                              torch.zeros(1)),
-        ("depformer_in.0.weight",                         torch.zeros(1)),
-        ("depformer_emb.0.weight",                        torch.zeros(1)),
-        ("depformer_text_emb.weight",                     torch.zeros(1)),
-        ("text_emb.weight",                               torch.zeros(1)),
-        ("text_linear.weight",                            torch.zeros(1)),
-        ("out_norm.weight",                               torch.zeros(1)),
+        ("depformer.layers.0.self_attn.q_proj.weight", torch.zeros(1)),
+        ("emb.0.weight", torch.zeros(1)),
+        ("linears.0.weight", torch.zeros(1)),
+        ("depformer_in.0.weight", torch.zeros(1)),
+        ("depformer_emb.0.weight", torch.zeros(1)),
+        ("depformer_text_emb.weight", torch.zeros(1)),
+        ("text_emb.weight", torch.zeros(1)),
+        ("text_linear.weight", torch.zeros(1)),
+        ("out_norm.weight", torch.zeros(1)),
         # An obviously-wrong key that should NOT route into stage 0.
-        ("mimi.encoder.conv.weight",                      torch.zeros(1)),
+        ("mimi.encoder.conv.weight", torch.zeros(1)),
     ]
     loaded = model.load_weights(iter(fake_weights))
 
     # All 10 valid prefixes should be routed; the mimi key dropped silently.
     assert len(loaded) == 10, f"expected 10 routed keys, got {len(loaded)}: {loaded}"
     assert all(
-        any(name.startswith(dest) for dest in (
-            "main_decoder.transformer.",
-            "main_decoder.text_emb.",
-            "main_decoder.text_linear.",
-            "main_decoder.out_norm.",
-            "main_decoder.emb.",
-            "depth_decoder.depformer.",
-            "depth_decoder.depformer_in.",
-            "depth_decoder.depformer_emb.",
-            "depth_decoder.depformer_text_emb.",
-            "depth_decoder.linears.",
-        ))
+        any(
+            name.startswith(dest)
+            for dest in (
+                "main_decoder.transformer.",
+                "main_decoder.text_emb.",
+                "main_decoder.text_linear.",
+                "main_decoder.out_norm.",
+                "main_decoder.emb.",
+                "depth_decoder.depformer.",
+                "depth_decoder.depformer_in.",
+                "depth_decoder.depformer_emb.",
+                "depth_decoder.depformer_text_emb.",
+                "depth_decoder.linears.",
+            )
+        )
         for name in loaded
     ), f"unexpected destination prefix in: {sorted(loaded)}"
 
@@ -224,13 +226,22 @@ def test_unified2mimi_flattens_codebook_major(monkeypatch):
     fake_outputs = [
         _fake_unified_output(
             torch.tensor(
-                [[10, 11, 12], [20, 21, 22], [30, 31, 32], [40, 41, 42],
-                 [50, 51, 52], [60, 61, 62], [70, 71, 72], [80, 81, 82]],
+                [
+                    [10, 11, 12],
+                    [20, 21, 22],
+                    [30, 31, 32],
+                    [40, 41, 42],
+                    [50, 51, 52],
+                    [60, 61, 62],
+                    [70, 71, 72],
+                    [80, 81, 82],
+                ],
                 dtype=torch.long,
             )
         )
     ]
     import vllm_omni.model_executor.stage_input_processors.qwen3_omni as q
+
     monkeypatch.setattr(q, "_validate_stage_inputs", lambda stages, src: fake_outputs)
 
     inputs = sip.unified2mimi(stage_list=[], engine_input_source=[0])
@@ -238,8 +249,7 @@ def test_unified2mimi_flattens_codebook_major(monkeypatch):
     # OmniTokensPrompt is a TypedDict, so access via [] not attribute.
     flat = inputs[0]["prompt_token_ids"]
     # Codebook-major flatten of [Q=8, T=3] should be cb0_t0..cb0_t2, cb1_t0..
-    expected = [10, 11, 12, 20, 21, 22, 30, 31, 32, 40, 41, 42,
-                50, 51, 52, 60, 61, 62, 70, 71, 72, 80, 81, 82]
+    expected = [10, 11, 12, 20, 21, 22, 30, 31, 32, 40, 41, 42, 50, 51, 52, 60, 61, 62, 70, 71, 72, 80, 81, 82]
     assert flat == expected
     assert inputs[0]["additional_information"] == {"num_codebooks": 8, "num_frames": 3}
 
@@ -266,6 +276,7 @@ def test_unified2mimi_transposes_accumulated_t_q_to_q_t(monkeypatch):
 
     fake_outputs = [_fake_unified_output(codes_tq)]
     import vllm_omni.model_executor.stage_input_processors.qwen3_omni as q_mod
+
     monkeypatch.setattr(q_mod, "_validate_stage_inputs", lambda stages, src: fake_outputs)
 
     inputs = sip.unified2mimi(stage_list=[], engine_input_source=[0])
@@ -278,8 +289,7 @@ def test_unified2mimi_transposes_accumulated_t_q_to_q_t(monkeypatch):
         for f in range(t):
             expected.append(cb * 10 + f)
     assert flat == expected, (
-        f"Expected codebook-major flatten of transposed [Q, T], "
-        f"got {flat[:16]}... vs expected {expected[:16]}..."
+        f"Expected codebook-major flatten of transposed [Q, T], got {flat[:16]}... vs expected {expected[:16]}..."
     )
     assert inputs[0]["additional_information"] == {"num_codebooks": q, "num_frames": t}
 
@@ -297,6 +307,7 @@ def test_unified2mimi_slices_dual_stream_to_moshi_half(monkeypatch):
 
     fake_outputs = [_fake_unified_output(codes)]
     import vllm_omni.model_executor.stage_input_processors.qwen3_omni as q
+
     monkeypatch.setattr(q, "_validate_stage_inputs", lambda stages, src: fake_outputs)
 
     inputs = sip.unified2mimi(stage_list=[], engine_input_source=[0])
@@ -315,6 +326,7 @@ def test_unified2mimi_skips_unfinished_requests(monkeypatch):
         _fake_unified_output(torch.zeros((8, 1), dtype=torch.long), finished=False),
     ]
     import vllm_omni.model_executor.stage_input_processors.qwen3_omni as q
+
     monkeypatch.setattr(q, "_validate_stage_inputs", lambda stages, src: fake_outputs)
 
     assert sip.unified2mimi(stage_list=[], engine_input_source=[0]) == []
@@ -328,11 +340,11 @@ def test_unified2mimi_skips_unfinished_requests(monkeypatch):
 def test_mimi_decoder_load_weights_returns_empty_set():
     """Stage 1 must NOT route weights from the main checkpoint iterator —
     Mimi weights live in a sibling tokenizer-*.safetensors file."""
-    from vllm_omni.model_executor.models.personaplex.personaplex_mimi_decoder import (
-        PersonaPlexMimiDecoder,
-    )
     from vllm_omni.model_executor.models.personaplex.configuration_personaplex import (
         PersonaPlexConfig,
+    )
+    from vllm_omni.model_executor.models.personaplex.personaplex_mimi_decoder import (
+        PersonaPlexMimiDecoder,
     )
 
     vllm_config = SimpleNamespace(
@@ -346,11 +358,11 @@ def test_mimi_decoder_load_weights_returns_empty_set():
 
 def test_mimi_decoder_missing_codec_file_raises_clear_error(tmp_path):
     """If the model dir has no tokenizer-*.safetensors, we get a clear error."""
-    from vllm_omni.model_executor.models.personaplex.personaplex_mimi_decoder import (
-        PersonaPlexMimiDecoder,
-    )
     from vllm_omni.model_executor.models.personaplex.configuration_personaplex import (
         PersonaPlexConfig,
+    )
+    from vllm_omni.model_executor.models.personaplex.personaplex_mimi_decoder import (
+        PersonaPlexMimiDecoder,
     )
 
     vllm_config = SimpleNamespace(
@@ -418,7 +430,8 @@ def test_preprocess_passes_through_pre_encoded_codes():
     codes_flat = torch.tensor([10, 20, 30, 40, 50, 60, 70, 80], dtype=torch.long)
     input_ids = torch.tensor([1], dtype=torch.long)
     _, _, update = model.preprocess(
-        input_ids, None,
+        input_ids,
+        None,
         additional_information={"user_audio_codes_frame": codes_flat},
     )
     assert "user_audio_codes_frame" in update
@@ -438,7 +451,8 @@ def test_preprocess_accepts_codes_in_existing_shapes():
     codes_bqf = torch.arange(8, dtype=torch.long).view(1, 8, 1)
     input_ids = torch.tensor([0], dtype=torch.long)
     _, _, update = model.preprocess(
-        input_ids, None,
+        input_ids,
+        None,
         additional_information={"user_audio_codes_frame": codes_bqf},
     )
     out = update["user_audio_codes_frame"]
@@ -454,7 +468,8 @@ def test_preprocess_flat_info_dict_not_nested():
     codes = torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8]], dtype=torch.long)
     input_ids = torch.tensor([0], dtype=torch.long)
     _, _, update = model.preprocess(
-        input_ids, None,
+        input_ids,
+        None,
         user_audio_codes_frame=codes,
     )
     assert update["user_audio_codes_frame"].shape == (1, 8, 1)
@@ -467,7 +482,8 @@ def test_preprocess_reset_stream_sentinel_is_honored():
     model = _make_personaplex_unified_skeleton()
 
     _, _, update = model.preprocess(
-        torch.tensor([0], dtype=torch.long), None,
+        torch.tensor([0], dtype=torch.long),
+        None,
         reset_stream=True,
     )
     assert update.get("preprocess_reset_done") is True
@@ -487,7 +503,8 @@ def test_preprocess_raw_waveform_without_moshi_is_swallowed():
     fake_wav = torch.zeros(1920, dtype=torch.float32)
     input_ids = torch.tensor([0], dtype=torch.long)
     _, _, update = model.preprocess(
-        input_ids, None,
+        input_ids,
+        None,
         additional_information={"user_audio_waveform": fake_wav},
     )
     # The encoder load fails (no weights in /tmp/nonexistent_model_dir),

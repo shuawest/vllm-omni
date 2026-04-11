@@ -76,9 +76,9 @@ if TYPE_CHECKING:  # pragma: no cover -- type stubs only
 
 
 _LAZY_ATTRS: dict[str, tuple[str, str]] = {
-    "LMModel":  ("moshi.models.lm",          "LMModel"),
-    "LMGen":    ("moshi.models.lm",          "LMGen"),
-    "MimiModel":("moshi.models.compression", "MimiModel"),
+    "LMModel": ("moshi.models.lm", "LMModel"),
+    "LMGen": ("moshi.models.lm", "LMGen"),
+    "MimiModel": ("moshi.models.compression", "MimiModel"),
 }
 
 
@@ -86,6 +86,7 @@ def __getattr__(name: str) -> Any:
     if name in _LAZY_ATTRS:
         mod_name, cls_name = _LAZY_ATTRS[name]
         import importlib
+
         try:
             mod = importlib.import_module(mod_name)
         except ImportError as e:
@@ -199,8 +200,7 @@ def build_lm_gen(
         ) from e
 
     assert not lm_model.training, (
-        "PersonaPlex build_lm_gen requires lm_model to be in eval() mode; "
-        "call lm_model.eval() before passing it in."
+        "PersonaPlex build_lm_gen requires lm_model to be in eval() mode; call lm_model.eval() before passing it in."
     )
     return LMGen(
         lm_model,
@@ -235,7 +235,6 @@ def get_silence_user_codes(device: Any, batch_size: int = 1) -> Any:
     """
     try:
         import torch
-
         from moshi.models.lm import SILENCE_TOKENS
     except ImportError as e:
         raise ImportError(
@@ -311,10 +310,9 @@ def build_lm_model(
     """
     try:
         import torch
-
-        from moshi.models.loaders import get_moshi_lm
         from moshi.models.lm import LMModel
         from moshi.models.loaders import _lm_kwargs as _moshi_lm_kwargs
+        from moshi.models.loaders import get_moshi_lm
     except ImportError as e:
         raise ImportError(
             "PersonaPlex: cannot import ``moshi.models.loaders.get_moshi_lm``. "
@@ -477,9 +475,10 @@ def iter_user_audio_codes(
     try:
         import numpy as np
         import torch
-
         from moshi.models.lm import (
             _iterate_audio as _iter_audio,
+        )
+        from moshi.models.lm import (
             encode_from_sphn as _encode_from_sphn,
         )
     except ImportError as e:
@@ -501,9 +500,7 @@ def iter_user_audio_codes(
         waveform = np.asarray(wf)
         if waveform.ndim == 1:
             waveform = waveform[None, :]
-        assert waveform.ndim == 2, (
-            f"iter_user_audio_codes: expected (C, T) waveform, got shape {waveform.shape}"
-        )
+        assert waveform.ndim == 2, f"iter_user_audio_codes: expected (C, T) waveform, got shape {waveform.shape}"
 
     audio_iter = _iter_audio(waveform, sample_interval_size=frame_size, pad=pad_last)
     for encoded in _encode_from_sphn(mimi_codec, audio_iter, max_batch=1):

@@ -11,6 +11,7 @@ We deliberately do NOT import ``personaplex_unified`` or
 and the real model classes, which makes package import heavy and would
 break CPU-only unit tests that don't have ``moshi`` installed.
 """
+
 from __future__ import annotations
 
 # Side effect: registers PersonaPlexConfig with transformers.AutoConfig.
