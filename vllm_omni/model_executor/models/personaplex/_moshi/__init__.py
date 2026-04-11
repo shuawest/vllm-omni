@@ -305,6 +305,107 @@ def build_lm_model(
     )
 
 
+def load_audio_file(
+    wav_path: str,
+    *,
+    sample_rate: int = 24_000,
+) -> Any:
+    """Load a WAV file and resample to Mimi's native rate.
+
+    Thin wrapper around NVIDIA's ``moshi.models.lm.load_audio`` — kept in the
+    shim so consumers never import ``moshi.*`` directly.
+
+    Returns:
+        A numpy float32 array of shape ``(channels, samples)`` at ``sample_rate``.
+    """
+    try:
+        from moshi.models.lm import load_audio as _load_audio
+    except ImportError as e:
+        raise ImportError(
+            "PersonaPlex: cannot import ``moshi.models.lm.load_audio``. "
+            "Phase 1 requires the NVIDIA PersonaPlex fork of the moshi "
+            "package."
+        ) from e
+    return _load_audio(wav_path, sample_rate)
+
+
+def iter_user_audio_codes(
+    mimi_codec: Any,
+    waveform_or_path: Any,
+    *,
+    sample_rate: int | None = None,
+    pad_last: bool = True,
+) -> Any:
+    """Yield per-frame ``[1, K, 1]`` user-audio Mimi codes from a waveform.
+
+    Glues NVIDIA's ``_iterate_audio`` (frame-chunking) + ``encode_from_sphn``
+    (batched encode) into a single generator suitable for feeding
+    ``LMGen.step(input_tokens=...)`` one frame at a time.
+
+    Args:
+        mimi_codec: A ``MimiModel`` instance (typically a second copy kept for
+            the user-audio encode side, since NVIDIA's ``offline.py`` keeps
+            encoder and decoder streaming states separate).
+        waveform_or_path: Either a path to a WAV file (str / Path), or a
+            pre-loaded numpy / torch array of shape ``(C, T)`` at the target
+            sample rate.
+        sample_rate: Override for the target sample rate when loading from a
+            path. Defaults to ``mimi_codec.sample_rate``.
+        pad_last: Passed through to ``_iterate_audio``. Zero-pads the final
+            chunk to the full frame width when ``True``.
+
+    Yields:
+        ``torch.LongTensor`` of shape ``[1, K, 1]`` per frame, where ``K`` is
+        the number of codebooks the Mimi encoder emits (PersonaPlex Mimi
+        uses ``K=8`` for the user-audio half).
+
+    Notes:
+        * ``LMGen.step`` takes a ``[B, dep_q_user=8, 1]`` tensor; this
+          generator emits exactly that shape with ``B=1``.
+        * The caller is responsible for entering streaming mode on the Mimi
+          codec **before** iterating: ``mimi_codec.streaming_forever(1)``.
+    """
+    try:
+        import numpy as np
+        import torch
+
+        from moshi.models.lm import (
+            _iterate_audio as _iter_audio,
+            encode_from_sphn as _encode_from_sphn,
+        )
+    except ImportError as e:
+        raise ImportError(
+            "PersonaPlex: cannot import user-audio iteration helpers from "
+            "``moshi.models.lm``. Phase 1 requires the NVIDIA PersonaPlex "
+            "fork of the moshi package."
+        ) from e
+
+    sr = sample_rate if sample_rate is not None else int(mimi_codec.sample_rate)
+    frame_size = int(mimi_codec.sample_rate / mimi_codec.frame_rate)
+
+    if isinstance(waveform_or_path, (str, bytes)) or hasattr(waveform_or_path, "__fspath__"):
+        waveform = load_audio_file(str(waveform_or_path), sample_rate=sr)
+    else:
+        wf = waveform_or_path
+        if isinstance(wf, torch.Tensor):
+            wf = wf.detach().to("cpu").numpy()
+        waveform = np.asarray(wf)
+        if waveform.ndim == 1:
+            waveform = waveform[None, :]
+        assert waveform.ndim == 2, (
+            f"iter_user_audio_codes: expected (C, T) waveform, got shape {waveform.shape}"
+        )
+
+    audio_iter = _iter_audio(waveform, sample_interval_size=frame_size, pad=pad_last)
+    for encoded in _encode_from_sphn(mimi_codec, audio_iter, max_batch=1):
+        # encoded: [1, K, F_frame] — typically F_frame == 1 since we feed
+        # one frame-size chunk at a time. Yield each column separately to
+        # keep the caller loop trivial.
+        assert encoded.ndim == 3 and encoded.shape[0] == 1, encoded.shape
+        for c in range(encoded.shape[-1]):
+            yield encoded[:, :, c : c + 1].to(dtype=torch.long)
+
+
 __all__ = [
     "LMModel",
     "LMGen",
@@ -313,4 +414,6 @@ __all__ = [
     "build_lm_model",
     "build_lm_gen",
     "get_silence_user_codes",
+    "load_audio_file",
+    "iter_user_audio_codes",
 ]
