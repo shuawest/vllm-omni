@@ -139,20 +139,56 @@ class PersonaPlexUnifiedForConditionalGeneration(nn.Module):
     # -- Lazy real-model loader ----------------------------------------------
 
     def _locate_main_safetensors(self) -> str:
-        """Find the main PersonaPlex ``model.safetensors`` file.
+        """Find the main PersonaPlex weights file (bf16 or int4).
 
-        NVIDIA's ``get_moshi_lm`` accepts either a single safetensors file or
-        a safetensors index; we prefer whichever of
-        ``model.safetensors`` / ``model.safetensors.index.json`` exists in
-        the checkpoint dir, matching the ``nvidia/personaplex-7b-v1`` layout
-        observed on dgxe.
+        Search order:
+
+        1. ``$PERSONAPLEX_INT4_PATH`` env var, if set and pointing at an
+           existing file. Used to plug in an externally-quantized
+           ``model.int4.safetensors`` (e.g. one produced on dgxe and
+           rsynced to a different machine) without having to colocate
+           it with the bf16 HF cache snapshot. ``build_lm_model`` will
+           sniff the safetensors metadata and dispatch to its int4
+           loader path automatically.
+
+        2. ``model.int4.safetensors`` next to the bf16 checkpoint
+           (i.e. inside the ``model_path`` directory). Same auto-
+           detection: ``is_int4_checkpoint`` -> int4 loader.
+
+        3. ``model.safetensors`` / ``model.safetensors.index.json`` —
+           the original bf16 path. NVIDIA's ``get_moshi_lm`` accepts
+           either a single file or a sharded index. This matches the
+           layout observed on dgxe for ``nvidia/personaplex-7b-v1``.
+
+        4. Any other ``*.safetensors`` in the dir that isn't a Mimi
+           tokenizer file (defensive fallback).
         """
         import glob
+
+        # 1) Explicit override via env var.
+        int4_env = os.environ.get("PERSONAPLEX_INT4_PATH")
+        if int4_env and os.path.isfile(int4_env):
+            logger.info(
+                "PersonaPlexUnified: using int4 weights from "
+                "PERSONAPLEX_INT4_PATH=%s",
+                int4_env,
+            )
+            return int4_env
 
         model_path: str = self.vllm_config.model_config.model
         if os.path.isfile(model_path):
             return model_path
 
+        # 2) int4 sibling file inside model_path.
+        int4_sibling = os.path.join(model_path, "model.int4.safetensors")
+        if os.path.exists(int4_sibling):
+            logger.info(
+                "PersonaPlexUnified: found sibling int4 weights at %s",
+                int4_sibling,
+            )
+            return int4_sibling
+
+        # 3) Standard bf16 layout.
         candidates = [
             os.path.join(model_path, "model.safetensors"),
             os.path.join(model_path, "model.safetensors.index.json"),
@@ -161,7 +197,7 @@ class PersonaPlexUnifiedForConditionalGeneration(nn.Module):
             if os.path.exists(cand):
                 return cand
 
-        # Fall back to any ``*.safetensors`` that is NOT a Mimi tokenizer file.
+        # 4) Fall back to any ``*.safetensors`` that is NOT a Mimi tokenizer file.
         extras = sorted(
             p for p in glob.glob(os.path.join(model_path, "*.safetensors"))
             if not os.path.basename(p).startswith("tokenizer-")
@@ -171,9 +207,12 @@ class PersonaPlexUnifiedForConditionalGeneration(nn.Module):
 
         raise FileNotFoundError(
             f"PersonaPlexUnified: no main LMModel safetensors file found in "
-            f"{model_path!r}. Expected ``model.safetensors`` or "
-            f"``model.safetensors.index.json`` (see "
-            f"design/personaplex/12-dgxe-findings.md)."
+            f"{model_path!r}. Expected ``model.safetensors``, "
+            f"``model.safetensors.index.json``, or ``model.int4.safetensors`` "
+            f"(see design/personaplex/12-dgxe-findings.md and "
+            f"design/personaplex/13-quant-fit-check.md). "
+            f"You may also set $PERSONAPLEX_INT4_PATH to point at an "
+            f"externally-quantized int4 checkpoint."
         )
 
     def _ensure_lm_model_loaded(self) -> Any:
@@ -207,8 +246,12 @@ class PersonaPlexUnifiedForConditionalGeneration(nn.Module):
 
         weights_path = self._locate_main_safetensors()
         device = self.vllm_config.device_config.device
-        # bf16 matches NVIDIA's reference dgxe deployment; Orin Nano int4
-        # quantization happens as a follow-up pass.
+        # ``build_lm_model`` sniffs the safetensors metadata and
+        # dispatches to either the bf16 ``get_moshi_lm`` path (matches
+        # NVIDIA's reference dgxe deployment) or the int4 path
+        # (``Int4Linear`` + ``Int4StreamingMHA``, suitable for the
+        # Orin Nano 8 GB budget). dtype is the *compute* dtype either
+        # way — int4 dequantizes inline back to bf16 for the matmul.
         self._lm_model = build_lm_model(
             weights_path,
             device=device,
