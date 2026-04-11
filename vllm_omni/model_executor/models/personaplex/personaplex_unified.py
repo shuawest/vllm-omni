@@ -705,6 +705,10 @@ class PersonaPlexUnifiedForConditionalGeneration(nn.Module):
                 dtype=torch.long,
                 device=device,
             )
+            # Stash the internally-sampled text token so ``sample()`` can
+            # return it to vllm-omni's AR model runner via the
+            # prefer_model_sampler path.
+            self._last_sampled_token_ids = next_text.view(1, 1)
             return OmniOutput(
                 text_hidden_states=stub_hidden_states,
                 multimodal_outputs={
@@ -714,13 +718,16 @@ class PersonaPlexUnifiedForConditionalGeneration(nn.Module):
                 next_token_id=next_text,
             )
 
+        # Real inference path — stash the sampled token for ``sample()``.
+        real_next_text = step_result["text_token"]
+        self._last_sampled_token_ids = real_next_text.view(1, 1)
         return OmniOutput(
             text_hidden_states=stub_hidden_states,
             multimodal_outputs={
                 "moshi_audio_codes": step_result["moshi_audio_codes"],
                 "is_warmup_frame": False,
             },
-            next_token_id=step_result["text_token"],
+            next_token_id=real_next_text,
         )
 
     def compute_logits(
@@ -728,9 +735,65 @@ class PersonaPlexUnifiedForConditionalGeneration(nn.Module):
         hidden_states: torch.Tensor | OmniOutput,
         sampling_metadata: Any = None,
     ) -> torch.Tensor | None:
-        # The unified stage samples text logits inside ``forward()`` so the
-        # outer vLLM sampler has nothing to do. Return ``None`` to short-circuit.
-        return None
+        """Return a shape-correct stub logits tensor.
+
+        PersonaPlex samples internally inside ``forward()`` (LMGen drives
+        text + audio temperature / top-k per stream) and then exposes the
+        sampled token via the ``sample()`` method on the prefer_model_sampler
+        path. The outer vLLM sampler never actually reads the values of the
+        tensor we return here, but several warmup code paths in vllm-omni's
+        model runner expect ``compute_logits`` to return a real tensor:
+
+          * ``_dummy_sampler_run`` reads ``logits.size(0)`` to build a
+            SamplingMetadata, then calls the standard sampler on those
+            logits.
+          * ``_dummy_run`` itself is guarded by the shape of the hidden
+            state tensor we return from ``forward()``.
+
+        Shape: ``[num_reqs, text_card]`` = ``[num_reqs, 32000]``.
+        """
+        if isinstance(hidden_states, OmniOutput):
+            hidden_states = hidden_states.text_hidden_states
+        if hidden_states is None:
+            return None
+        num_reqs = int(hidden_states.shape[0])
+        return torch.zeros(
+            (num_reqs, self.lm_kwargs.text_card),
+            dtype=hidden_states.dtype,
+            device=hidden_states.device,
+        )
+
+    def sample(
+        self,
+        logits: torch.Tensor,
+        sampling_metadata: Any = None,
+    ):
+        """Return a SamplerOutput holding the token PersonaPlex sampled internally.
+
+        Under the ``prefer_model_sampler=True`` protocol, vllm-omni's
+        ``gpu_ar_model_runner`` calls this method in place of its standard
+        sampler when ``compute_logits`` returns a tensor. We ignore
+        ``logits`` entirely (it's a zero-stub from compute_logits) and
+        return the token that was already sampled inside ``forward()``.
+        """
+        from vllm.v1.outputs import SamplerOutput
+
+        sampled = getattr(self, "_last_sampled_token_ids", None)
+        if sampled is None:
+            # Shouldn't happen in normal flow — forward() always stashes.
+            # Fallback: emit a padding token.
+            pad = int(self._lm_model.text_padding_token_id) if self._lm_model is not None else 0
+            num_reqs = int(logits.shape[0]) if logits is not None else 1
+            sampled = torch.full(
+                (num_reqs, 1),
+                pad,
+                dtype=torch.long,
+                device=logits.device if logits is not None else torch.device("cpu"),
+            )
+        return SamplerOutput(
+            sampled_token_ids=sampled,
+            logprobs_tensors=None,
+        )
 
     # -- Weight loading ------------------------------------------------------
 
