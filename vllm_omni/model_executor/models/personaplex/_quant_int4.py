@@ -117,6 +117,22 @@ class Int4Linear(nn.Module):
 
     # -- Dequant forward -----------------------------------------------------
 
+    @property
+    def weight(self) -> torch.Tensor:
+        """Return the dequantized weight tensor.
+
+        Some moshi modules (notably ``ActivationGating`` in
+        ``moshi/modules/gating.py``) reach into ``linear.weight``
+        directly and pass it into a compiled kernel instead of going
+        through ``Linear.forward``. Exposing ``weight`` as a property
+        that calls :meth:`_dequant_weight` keeps those call sites
+        working unchanged — at the cost of one dequant per access.
+        For the gating FFN this fires twice per transformer block per
+        token, which is the same frequency ``forward()`` would have
+        triggered a dequant anyway, so there's no extra overhead.
+        """
+        return self._dequant_weight()
+
     def _dequant_weight(self) -> torch.Tensor:
         """Return the full [out, in] dequantized weight in ``dequant_dtype``."""
         packed = self.packed
