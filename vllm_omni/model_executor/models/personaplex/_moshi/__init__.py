@@ -407,19 +407,41 @@ def build_lm_model(
         # these tensors — the checkpoint immediately overwrites them
         # in the loader pass, so we lose nothing by dropping the
         # in-memory CPU copies.
+        # IMPORTANT dtype coercion: cast floating-point tensors to the
+        # caller-requested ``dtype`` right here at meta-creation time.
+        # Without this, moshi's default-fp32 tensors (``text_linear``,
+        # ``out_norm``, ...) come back as fp32 after the residual
+        # materialize pass, and the later ``model.to(dtype=bf16)`` at
+        # the bottom of this function has to allocate a 2x peak
+        # temporary to do the real fp32→bf16 cast. On fragmented
+        # preseed pools (25+ retries during int4 swap) no single free
+        # block is large enough for the ~260 MB ``text_linear.weight``
+        # cast temp, and the call OOMs even though total free ≈ 480 MB.
+        # By casting at meta, ``model.to(dtype)`` becomes a no-op on
+        # these tensors — they land on cuda already at the target dtype.
         for _coerce_mod in model.modules():
             for _pname, _p in list(_coerce_mod._parameters.items()):
                 if _p is None or _p.device.type == "meta":
                     continue
+                _target_dtype = (
+                    dtype
+                    if (dtype is not None and _p.dtype.is_floating_point)
+                    else _p.dtype
+                )
                 _coerce_mod._parameters[_pname] = torch.nn.Parameter(
-                    torch.empty(_p.shape, dtype=_p.dtype, device="meta"),
+                    torch.empty(_p.shape, dtype=_target_dtype, device="meta"),
                     requires_grad=_p.requires_grad,
                 )
             for _bname, _b in list(_coerce_mod._buffers.items()):
                 if _b is None or _b.device.type == "meta":
                     continue
+                _target_dtype = (
+                    dtype
+                    if (dtype is not None and _b.dtype.is_floating_point)
+                    else _b.dtype
+                )
                 _coerce_mod._buffers[_bname] = torch.empty(
-                    _b.shape, dtype=_b.dtype, device="meta"
+                    _b.shape, dtype=_target_dtype, device="meta"
                 )
 
         # -- Kept-bf16 arena FIRST --------------------------------------
@@ -882,23 +904,34 @@ def build_lm_model(
                     continue
                 _mod._buffers[_b_name] = torch.empty_like(_b, device=device)
 
-        # Match moshi's ``get_moshi_lm`` convention: cast every float /
-        # complex tensor to ``dtype``. This is necessary because LMModel
-        # constructs ``text_linear`` and ``out_norm`` via
-        # ``torch.nn.Linear(...)`` / ``create_norm_fn(...)`` *without*
-        # forwarding the ``dtype`` kwarg, so after the meta-init above
-        # they still live at ``torch.get_default_dtype()`` (typically
-        # float32). Without this cast, ``text_linear(transformer_out)``
-        # raises ``expected m1 and m2 to have the same dtype`` as soon
-        # as the text head runs.
+        # NOTE: we deliberately SKIP the stock ``model.to(dtype=dtype)``
+        # cast that ``get_moshi_lm`` does. On the Jetson Orin Nano's
+        # fragmented nvmap post-load pool, that single sweeping cast
+        # double-allocates every floating tensor (source + dest) and
+        # OOMs on the ~100-300 MB ``text_linear.weight`` / int4-scale
+        # sub-casts. We don't need it because:
         #
-        # ``Tensor.to(dtype=...)`` only touches floating / complex
-        # tensors, so the Int4Linear ``packed`` uint8 buffers and the
-        # SMHA ``_in_proj_packed`` buffers are left alone. The fp16
-        # scale buffers are converted to bf16, but the dequant math
-        # already casts through ``scale.to(dequant_dtype)`` so the
-        # result is identical modulo a negligible round-trip.
-        model.to(dtype=dtype)
+        #   1. The meta-coercion loop above already landed every
+        #      ``__init__``-time floating tensor (params + buffers,
+        #      including ``text_linear.weight`` and ``out_norm``) at
+        #      the target ``dtype`` at meta time, so the residual
+        #      meta-materialize pass below creates them directly on
+        #      cuda at the right dtype.
+        #   2. The kept-bf16 arena tensors are already bf16.
+        #   3. The int4 swap leaves ``packed`` uint8 alone (correct)
+        #      and installs ``scale`` buffers as fp16 (also correct —
+        #      the int4 dequant hot path does ``scale.to(dequant_dtype)``
+        #      on every call so the fp16 → bf16 round-trip is folded
+        #      into the matmul-local cast rather than a whole-model
+        #      walk).
+        #
+        # If a future change introduces a non-target-dtype float tensor
+        # somewhere (e.g., a new buffer registered *after* the meta-
+        # coercion loop has already run), the first forward will raise
+        # ``expected m1 and m2 to have the same dtype``. That's a loud
+        # failure, not a silent correctness bug — which is what we
+        # want, because the fix is always "cast that one buffer in
+        # place when it's registered", not "sweep the whole model".
 
         # Stream-load the int4 checkpoint. ``strict_kept=False`` because
         # the LMModel state_dict contains a few extra buffers (rotary
