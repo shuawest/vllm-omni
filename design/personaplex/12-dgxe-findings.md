@@ -831,20 +831,77 @@ the decision to stand up the dev venv now rather than later.
     `unified2mimi` stage input processor handoff. First live
     validation of every PersonaPlex code path that runs inside an
     `AsyncOmniEngine` stage worker (commits `c86f273b`, `f199949a`).
-12. **Next.** GPU model-load validation — wait for the external
-    `VLLM::EngineCore` / Nemotron Super container on dgxe to release
-    GPU memory, then load the full 8.37 B bf16 LMModel on the GB10
-    and re-run the reference-parity + live-forward sanities with
-    `--device cuda`. Expected CPU→GPU speedup: ~50–100× on
+12. ✅ **Done.** `AsyncOmniEngine` multiprocess boot path is green on
+    GPU. `Omni(model=..., stage_configs_path=personaplex.yaml)` spawns
+    both stage workers (unified + mimi), loads the 8.37 B bf16
+    LMModel on GB10, completes kernel warmup + cudagraph capture, and
+    closes cleanly in 129 s. Six fixes landed walking this ladder:
+
+    a. **`configuration_personaplex.py` AutoConfig registration**
+       (commit `6dd63868`). `AutoConfig.register("personaplex", ...)`
+       as a package-import side effect so vLLM's `ModelConfig` build
+       doesn't fail with `model type 'personaplex' not recognized`.
+    b. **Dataclass JSON serialization** (commit `c4405880`). Override
+       `PersonaPlexConfig.to_dict()` to `asdict()` the nested
+       `lm_kwargs` / `mimi_kwargs` dataclasses; `PretrainedConfig.__repr__`
+       otherwise crashes with
+       `TypeError: Object of type PersonaPlexLMKwargs is not JSON serializable`.
+    c. **`max_position_embeddings` upper bound** (commit `67a00ee3`).
+       `lm_kwargs.context=3000` conflates frames with flat tokens;
+       vLLM's `ModelConfig` validator compares stage yaml
+       `max_model_len` (16384/24576) against that. Expose 32768 as
+       the validator upper bound.
+    d. **Stub `text_hidden_states` tensor** (commit `4e4b82e6`).
+       `gpu_model_runner._dummy_run` unconditionally indexes
+       `hidden_states[logit_indices]` after `forward()`; returning
+       `None` from our OmniOutput crashes kernel warmup. Return a
+       `[num_tokens, dim]` zeros tensor instead.
+    e. **Stub `compute_logits` + `sample()`** (commit `aa97a94a`).
+       `_dummy_sampler_run` reads `logits.size(0)` then runs the
+       standard sampler; and `gpu_ar_model_runner` needs a
+       `model.sample()` method for the `prefer_model_sampler=True`
+       path. `compute_logits` now returns `[num_reqs, text_card]`
+       zeros and `sample()` returns a `SamplerOutput` built from
+       the token PersonaPlex already sampled internally in
+       `forward()` (stashed on `self._last_sampled_token_ids`).
+    f. **`skip_tokenizer_init: true`** in both stage yamls (commit
+       `d79b430f`). vLLM's `StructuredOutputManager` constructor
+       unconditionally calls `AutoTokenizer.from_pretrained(...)`
+       which fails with `KeyError: 'PersonaPlexConfig'` since
+       PersonaPlex ships only a SentencePiece `.model` file, no HF
+       tokenizer. `skip_tokenizer_init` short-circuits this.
+
+    Boot probe output::
+
+        [1] Omni + PersonaPlex package imported in 3.18s
+        [2] Omni booted in 129.2s  num_stages=2
+        [3] Omni is up.
+        [4] omni.close() clean
+        OK — AsyncOmniEngine boot path is green.
+
+    This is the last Phase 1 piece of infrastructure not previously
+    validated. Every component that has to run inside a stage worker
+    subprocess has now been exercised at least once. The next step
+    is to actually call `omni.generate(...)` to drive one Moshi
+    frame through the full pipeline.
+13. **Next.** End-to-end `omni.generate(...)` — drive one request
+    through the booted `AsyncOmniEngine`. This exercises the
+    scheduler (`OmniARScheduler` stage 0 →
+    `OmniGenerationScheduler` stage 1), the cross-stage connector,
+    the `unified2mimi` custom input processor (already unit-tested
+    in the live-forward sanity), and the final `audio` output
+    marshalling. Expected to surface a small handful of scheduler
+    /input-shape integration issues. Will give us the first full
+    vllm-omni-driven audio turn for PersonaPlex.
+14. GPU model-load validation on reference parity — now that the
+    `AsyncOmniEngine` boot works on GPU, the 129 s boot includes
+    the 8.37 B model load (proving GPU model load itself works).
+    Re-run the reference-parity script with `--device cuda` to get
+    a real GPU-side parity check against NVIDIA offline.py on the
+    same seed. Expected CPU→GPU speedup: ~50–100× on
     `step_system_prompts` (currently 6.7 min CPU), ~20× on per-frame
-    latency (4.5 s CPU → ~200 ms GPU), crossing the 80 ms real-time
-    bar only with further kernel tuning.
-13. `AsyncOmniEngine` multiprocess boot — instantiate `Omni(model=...,
-    stage_configs_path=personaplex.yaml)` and drive one request
-    through `omni.generate(...)`. This wraps the already-green
-    live-forward path in the full stage-worker subprocess +
-    scheduler plumbing. Should mostly test infrastructure, not
-    PersonaPlex model logic.
+    latency (4.5 s CPU → ~200 ms GPU). Gated only on having a
+    free-enough GB10 window.
 14. Parity-test our stage 0 + stage 1 against NVIDIA's `offline.py`
     output for the same seed, diffing the intermediate codec-code
     stream at the stage 0 → stage 1 boundary. Now that both sides
