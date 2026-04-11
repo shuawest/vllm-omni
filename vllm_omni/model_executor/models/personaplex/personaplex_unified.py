@@ -631,9 +631,14 @@ class PersonaPlexUnifiedForConditionalGeneration(nn.Module):
 
         Returns:
             ``OmniOutput`` with:
-              * ``text_hidden_states`` = ``None`` (we don't expose Helium's
-                intermediate state to the outer sampler; ``prefer_model_sampler``
-                is ``True``).
+              * ``text_hidden_states`` = stub zeros tensor of shape
+                ``[num_tokens, lm_kwargs.dim]``. We don't expose Helium's
+                intermediate state to the outer sampler because
+                ``prefer_model_sampler`` is ``True`` and ``compute_logits``
+                returns ``None``. The stub tensor exists purely because
+                vllm-omni's ``gpu_model_runner._dummy_run`` unconditionally
+                indexes ``hidden_states[logit_indices_device]`` after
+                forward() returns during kernel warmup / cudagraph capture.
               * ``multimodal_outputs["moshi_audio_codes"]`` = ``[1, 8]``
                 long tensor of this frame's Moshi audio codes. Stage 1
                 (``PersonaPlexMimiDecoder``) reads this key.
@@ -641,6 +646,28 @@ class PersonaPlexUnifiedForConditionalGeneration(nn.Module):
                 text token for this frame (or a padding token during warmup).
         """
         self._ensure_lm_model_loaded()
+
+        # vllm-omni's gpu_model_runner._dummy_run unconditionally indexes
+        # ``hidden_states[logit_indices_device]`` after forward() returns, so
+        # even though ``prefer_model_sampler=True`` / ``compute_logits→None``
+        # means our hidden_states tensor is never actually read by the
+        # sampler, we must return a shape-correct stub to survive warmup
+        # and cudagraph capture. Shape is ``[num_tokens, dim]``.
+        num_tokens = 1
+        if input_ids is not None and input_ids.numel() > 0:
+            num_tokens = int(input_ids.shape[0])
+        elif positions is not None and positions.numel() > 0:
+            num_tokens = int(positions.shape[0])
+        stub_device = (
+            self._lm_model.device if self._lm_model is not None
+            else (input_ids.device if input_ids is not None else torch.device("cpu"))
+        )
+        stub_dtype = self.vllm_config.model_config.dtype
+        stub_hidden_states = torch.zeros(
+            (num_tokens, self.lm_kwargs.dim),
+            dtype=stub_dtype,
+            device=stub_device,
+        )
 
         runtime_ai_list: list[dict[str, Any]] = (
             runtime_additional_information
@@ -679,7 +706,7 @@ class PersonaPlexUnifiedForConditionalGeneration(nn.Module):
                 device=device,
             )
             return OmniOutput(
-                text_hidden_states=None,
+                text_hidden_states=stub_hidden_states,
                 multimodal_outputs={
                     "moshi_audio_codes": silence_audio,
                     "is_warmup_frame": True,
@@ -688,7 +715,7 @@ class PersonaPlexUnifiedForConditionalGeneration(nn.Module):
             )
 
         return OmniOutput(
-            text_hidden_states=None,
+            text_hidden_states=stub_hidden_states,
             multimodal_outputs={
                 "moshi_audio_codes": step_result["moshi_audio_codes"],
                 "is_warmup_frame": False,
