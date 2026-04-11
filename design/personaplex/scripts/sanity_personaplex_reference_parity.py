@@ -314,8 +314,22 @@ def main() -> int:
 
     # 2. Voice prompt. ``.pt`` files contain pre-encoded embeddings;
     # anything else is treated as an audio file. Matches offline.py.
+    #
+    # NVIDIA's ``load_voice_prompt_embeddings`` calls ``torch.load`` without
+    # a ``map_location`` argument, so a .pt saved on GPU cannot load on a
+    # CPU-only run. We monkey-patch ``torch.load`` for the duration of the
+    # call to force CPU mapping. Harmless on GPU runs — ``map_location``
+    # defaults to CPU only triggers when the saved device is unavailable.
     if str(voice_path).endswith(".pt"):
-        lm_gen.load_voice_prompt_embeddings(str(voice_path))
+        _orig_load = torch.load
+        def _patched_load(f, *a, **kw):
+            kw.setdefault("map_location", device)
+            return _orig_load(f, *a, **kw)
+        torch.load = _patched_load  # type: ignore[assignment]
+        try:
+            lm_gen.load_voice_prompt_embeddings(str(voice_path))
+        finally:
+            torch.load = _orig_load  # type: ignore[assignment]
         print(f"[8] voice prompt embeddings loaded: {voice_path.name}")
     else:
         lm_gen.load_voice_prompt(str(voice_path))
