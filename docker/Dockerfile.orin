@@ -86,14 +86,31 @@ COPY . ${COMMON_WORKDIR}/vllm-omni
 # ``PIP_INDEX_URL=https://pypi.org/simple/`` for *this* RUN only so
 # pip (and any build-backend subprocesses it spawns to install
 # setuptools/wheel/setuptools-scm) uses the public PyPI index. We
-# keep ``--extra-index-url`` pointed at the dustynv index as a
-# fallback in case a package is only published there.
-ENV PIP_INDEX_URL=https://pypi.org/simple/ \
-    PIP_EXTRA_INDEX_URL=https://pypi.jetson-ai-lab.dev/jp6/cu128
+# intentionally do NOT set an extra index — none of the deps below
+# exist in the dustynv mirror, and including it there wastes 30-60 s
+# per package on DNS retries when the mirror is unreachable.
+ENV PIP_INDEX_URL=https://pypi.org/simple/
 
+#
+# Dep list derivation:
+#
+# - ``aenum==3.1.16`` — hard import at ``vllm_omni/patch.py`` top
+#   level, used for ``extend_enum`` on vLLM's internal enums. Without
+#   it, ``import vllm_omni`` raises ModuleNotFoundError.
+# - ``einops``, ``prettytable``, ``pyzmq``, ``janus``, ``omegaconf``,
+#   ``tqdm``, ``librosa``, ``resampy``, ``soundfile``, ``pydub``,
+#   ``av``, ``safetensors``, ``sentencepiece`` — all pulled by
+#   ``requirements/common.txt`` and used across the Mimi audio path
+#   and the core scheduler.
+# - We deliberately skip ``torchsde``, ``x-transformers``,
+#   ``openai-whisper``, ``diffusers``, ``accelerate``, ``cache-dit``,
+#   ``imageio`` — those are pulled in by other vllm-omni models (SD,
+#   WAN, whisper) that we don't run on the Orin Nano. Keeping the
+#   image lean shaves ~1.5 GB off the container.
 RUN python3 -m pip install --no-cache-dir --no-deps \
         ${COMMON_WORKDIR}/vllm-omni && \
     python3 -m pip install --no-cache-dir \
+        "aenum==3.1.16" \
         "av>=14.0.0" \
         "omegaconf>=2.3.0" \
         "librosa>=0.11.0" \
